@@ -1,0 +1,45 @@
+# Unity generates these; they are rebuilt on import and are machine-specific.
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+# Game builds and test output.
+/export/
+/TestResults/
+*.app
+*.apk
+*.aab
+sysinfo.txt
+crashlytics-build.properties
+
+# IDE project files (Unity regenerates them) and personal editor settings.
+*.csproj
+*.sln
+*.slnx
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+.vs/
+.vscode/
+.idea/
+
+# Unity "Get Started" template tutorials: not part of the game (to be removed).
+/Assets/Tutorials/
+/Assets/Tutorials.meta
+
+# OS clutter.
+.DS_Store
+Thumbs.db

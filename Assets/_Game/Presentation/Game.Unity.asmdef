@@ -1,0 +1,22 @@
+{
+    "name": "Game.Unity",
+    "rootNamespace": "Game.Presentation",
+    "references": [
+        "Game.Core",
+        "Game.Platform",
+        "Game.Online",
+        "Unity.InputSystem",
+        "UnityEngine.UI",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Universal.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
