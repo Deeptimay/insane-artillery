@@ -46,16 +46,17 @@ namespace Game.Presentation.UI
         private readonly RectTransform[] _rects = new RectTransform[PoolSize];
         private readonly Particle[] _particles = new Particle[PoolSize];
         private readonly Color _winner;
-        private readonly Action _onBurst;
+        private readonly Action<Audio.FireworkSound, float> _onSound;
         private int _next;
         private float _age;
         private float _launchTimer = FirstLaunch;
         private bool _firstSalvo = true;
 
-        public Fireworks(RectTransform parent, Color winner, Action onBurst)
+        /// <param name="onSound">Plays a firework sound, panned -1 (left) .. 1 (right); may be null.</param>
+        public Fireworks(RectTransform parent, Color winner, Action<Audio.FireworkSound, float> onSound)
         {
             _winner = winner;
-            _onBurst = onBurst;
+            _onSound = onSound;
             _area = UiFactory.CreateRect(parent, "Fireworks", Vector2.zero, Vector2.one);
             for (int i = 0; i < PoolSize; i++)
             {
@@ -105,11 +106,11 @@ namespace Game.Presentation.UI
             float speed = Mathf.Sqrt(2f * RocketGravity * rise);
             float lean = (left ? 1f : -1f) * Random.Range(10f, 60f); // drift a little inwards, towards the panel
             Spawn(Kind.Rocket, new Vector2(x * size.x, 0f), new Vector2(lean, speed), 10f, Color.white, 10f);
+            _onSound?.Invoke(Audio.FireworkSound.Launch, x * 2f - 1f);
         }
 
         private void Burst(Vector2 at)
         {
-            _onBurst?.Invoke();
 
             // Colour scheme: mostly the winner's colour, sometimes gold or a two-tone mix.
             float pick = Random.value;
@@ -119,6 +120,8 @@ namespace Game.Presentation.UI
             Spawn(Kind.Flash, at, Vector2.zero, 170f, Color.Lerp(primary, Color.white, 0.6f), 0.22f);
 
             int style = Random.Range(0, 3);
+            float pan = _area.rect.width > 0f ? at.x / _area.rect.width * 2f - 1f : 0f;
+            _onSound?.Invoke(style == 2 ? Audio.FireworkSound.CrackleBoom : Audio.FireworkSound.Boom, pan);
             int count = style == 0 ? 36 : 46;
             float speed = Random.Range(230f, 320f);
             for (int i = 0; i < count; i++)

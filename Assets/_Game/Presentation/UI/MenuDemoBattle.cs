@@ -19,7 +19,8 @@ namespace Game.Presentation.UI
     {
         private const float StepSeconds = 1f / MatchSimulation.TicksPerSecond;
         private const int MaxStepsPerFrame = 8;
-        private const float ThinkSeconds = 1.6f;      // a little slower than a real CPU turn: it's scenery
+        // Scenery, so slower than a real CPU turn; calm leaves long, quiet gaps between shots.
+        private static float ThinkSeconds => Common.Feel.Lively ? 1.6f : 4.5f;
         private const float RestartDelay = 3.5f;      // after the battle ends, before the next one
         private const int MaxTurns = 40;              // long stalemates restart too
         private const float FadeSeconds = 0.6f;
@@ -96,7 +97,7 @@ namespace Game.Presentation.UI
         }
 
         private void OnCameraMoved(Vector2 centre, float deltaTime) =>
-            _view.UpdateBackdrop(centre, FixConvert.ToFloat(_sim.Wind), deltaTime);
+            _view.UpdateBackdrop(FixConvert.ToFloat(_sim.Wind), deltaTime);
 
         private void StartBattle()
         {
@@ -117,7 +118,7 @@ namespace Game.Presentation.UI
                 _aims[i] = new AimState { Angle = faceRight ? 50f : 130f, Power = 60f, WeaponId = WeaponCatalog.PebbleId };
             }
 
-            _view = new MatchView(_sim, _uiLayer, _app.CameraRig.Camera, colors);
+            _view = new MatchView(_sim, _uiLayer, _app.CameraRig.Camera, colors, music: _app.Music);
             _app.CameraRig.FitWorld(_view.WorldSize);
             _accumulator = 0f;
             _overTimer = 0f;

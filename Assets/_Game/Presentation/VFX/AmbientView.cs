@@ -23,6 +23,7 @@ namespace Game.Presentation.VFX
             public float Spin;
             public float Angle;
             public bool Front;
+            public Color Base;
         }
 
         private static readonly Color[] LeafColors =
@@ -35,10 +36,11 @@ namespace Game.Presentation.VFX
         private readonly Mote[] _motes;
         private bool _placed;
 
-        public AmbientView(Transform parent, AmbientKind kind, Color dirt)
+        /// <param name="density">More (or fewer) motes than usual: a snowstorm is about twice a normal snowfall.</param>
+        public AmbientView(Transform parent, AmbientKind kind, Color dirt, float density = 1f)
         {
             _kind = kind;
-            int count = kind == AmbientKind.Snow ? 150 : kind == AmbientKind.Dust ? 90 : 40;
+            int count = Mathf.RoundToInt((kind == AmbientKind.Snow ? 150 : kind == AmbientKind.Dust ? 90 : 40) * density);
             _motes = new Mote[count];
             var root = new GameObject("Ambient").transform;
             root.SetParent(parent, false);
@@ -77,16 +79,20 @@ namespace Game.Presentation.VFX
                     Size = depth * SizeFor(kind),
                     Fall = depth * FallFor(kind),
                     Drift = depth * Random.Range(-0.01f, 0.01f),
+                    Base = color,
                 };
             }
         }
 
+        /// <summary>The light of the moment: motes are flat sprites, so they're dimmed by hand at night.</summary>
+        public Color Tint { get; set; } = Color.white;
+
         /// <param name="windFraction">Wind as a fraction of the maximum, -1..1: everything leans with it.</param>
         public void Update(Camera camera, float windFraction, float deltaTime)
         {
-            float viewHeight = camera.orthographicSize * 2f;
+            float viewHeight = CameraControl.CameraRig.HalfHeightAt(camera) * 2f;
             float viewWidth = viewHeight * camera.aspect;
-            Vector2 centre = camera.transform.position;
+            Vector2 centre = CameraControl.CameraRig.CentreAt(camera);
             float halfW = viewWidth * 0.55f, halfH = viewHeight * 0.55f;
 
             if (!_placed)
@@ -116,6 +122,8 @@ namespace Game.Presentation.VFX
                 if (mote.Position.y < centre.y - halfH) mote.Position.y += halfH * 2f;
                 else if (mote.Position.y > centre.y + halfH) mote.Position.y -= halfH * 2f;
 
+                Color tint = Tint;
+                mote.Renderer.color = new Color(mote.Base.r * tint.r, mote.Base.g * tint.g, mote.Base.b * tint.b, mote.Base.a);
                 float size = mote.Size * viewHeight;
                 mote.Transform.localPosition = mote.Position;
                 if (_kind == AmbientKind.Leaves)

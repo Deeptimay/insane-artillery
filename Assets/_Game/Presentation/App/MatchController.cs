@@ -35,7 +35,9 @@ namespace Game.Presentation.App
         private const float FinePowerSpeed = 8f;
         private const float CpuThinkSeconds = 1.2f;
         private const float DriveColumnsPerSecond = 16f;   // matches TankView's drive speed (4 units/s)
-        private const float OnlineDriveSendSeconds = 0.15f; // online, drives are batched to keep messages few
+        private const float OnlineDriveSendSeconds = 0.1f;  // online, drives are batched to keep messages few
+        private const float AimSendSeconds = 1f / 15f;      // online aim previews: smooth enough with the barrel's easing
+        private const float AimResendSeconds = 0.5f;        // previews are unreliable, so the latest is repeated
         private const float SlowMotionScale = 0.3f;
         private const float SlowMotionSeconds = 0.9f;        // real time
         private const float KillCamDistance = 7f;            // a lethal shell this close to its target slows time
@@ -48,6 +50,10 @@ namespace Game.Presentation.App
         private readonly CpuDifficulty _cpuDifficulty;
         private readonly IOnlineService _online;
         private readonly int _localSeat;
+        private readonly string[] _playerNames;
+        private float _aimSendTimer;
+        private float _aimResendTimer;
+        private (int seat, int turn, int angle, int power, int weapon) _lastAimSent = (-1, -1, -1, -1, -1);
         private readonly MatchSimulation _sim;
         private readonly DeterministicRng _cpuRng;
         private readonly AimState[] _aims;
@@ -70,6 +76,8 @@ namespace Game.Presentation.App
         private float[] _dummyCooldown;
         private int[] _dummyTarget;
         private bool _paused;
+        private float _pauseClock;   // seconds into the scenic pause, for the slow camera drift
+        private const float DriftPeriod = 80f;
         private bool _resultsShown;
         private float[] _driveCarry;
         private readonly CameraDirector _director = new CameraDirector();
@@ -89,8 +97,10 @@ namespace Game.Presentation.App
         /// <param name="localSeat">Online: the seat this machine controls. Ignored offline.</param>
         /// <param name="seatInputs">Controller per seat from ControllerAssignment; null entries for non-local seats.</param>
         public MatchController(GameBootstrap app, MatchSettings settings, SeatKind[] seats, SeatInput[] seatInputs,
-            CpuDifficulty cpuDifficulty, IOnlineService online = null, int localSeat = -1, bool shareControllers = false)
+            CpuDifficulty cpuDifficulty, IOnlineService online = null, int localSeat = -1, bool shareControllers = false,
+            string[] playerNames = null)
         {
+            _playerNames = playerNames ?? new string[0];
             _shareControllers = shareControllers;
             _app = app;
             _settings = settings;
@@ -136,7 +146,7 @@ namespace Game.Presentation.App
             PreAimHumans();
             if (_practice) CreateDummyBrains();
 
-            _view = new MatchView(_sim, app.UiRoot, app.CameraRig.Camera, _tankColors);
+            _view = new MatchView(_sim, app.UiRoot, app.CameraRig.Camera, _tankColors, app.Sfx, app.Music);
             _hud = new MatchHud(app.UiRoot);
             app.CameraRig.FitWorld(_view.WorldSize);
             app.CameraRig.Moved += OnCameraMoved;
@@ -154,6 +164,7 @@ namespace Game.Presentation.App
                 _online.ShotReceived += OnShotReceived;
                 _online.ShotRequested += OnShotRequested;
                 _online.SeatDisconnected += OnSeatDisconnected;
+                _online.AimReceived += OnAimReceived;
             }
         }
 
@@ -178,14 +189,26 @@ namespace Game.Presentation.App
 
             if (_paused)
             {
-                UpdatePaused(input);
+                UpdatePaused(input, deltaTime);
                 if (!IsOnline) return; // online, the match keeps running for everyone else
             }
             else if (input.PausePressed && _sim.Phase != MatchPhase.MatchOver)
             {
                 _paused = true;
                 _app.Feedback.StopRumble();
-                _hud.ShowOverlay($"Paused\n\n<size=30>{_app.Prompt(PromptAction.Pause)} or {_app.Prompt(PromptAction.Confirm)}: resume\n{_app.Prompt(PromptAction.Back)}: quit to menu</size>");
+                if (IsOnline)
+                {
+                    _hud.ShowOverlay($"Paused\n\n<size=30>{_app.Prompt(PromptAction.Pause)} or {_app.Prompt(PromptAction.Confirm)}: resume\n{_app.Prompt(PromptAction.Back)}: quit to menu</size>");
+                }
+                else
+                {
+                    // Offline the world can stop, so the pause becomes a quiet place: the HUD steps aside and the
+                    // camera drifts slowly over the landscape while weather, birds and the day carry on.
+                    _pauseClock = 0f;
+                    _hud.StepAside(true);
+                    _hud.Scenic.Show($"{_app.Prompt(PromptAction.Pause)}  Resume      {_app.Prompt(PromptAction.NextWeapon)}  Breathe      {_app.Prompt(PromptAction.Back)}  Quit to menu");
+                }
+
                 return;
             }
 
@@ -212,6 +235,7 @@ namespace Game.Presentation.App
             ShowLastImpacts();
             AnnounceCommentary();
             DirectCamera(deltaTime);
+            ShareAim(deltaTime);
             _hud.Update(deltaTime);
             RefreshHud();
         }
@@ -223,9 +247,11 @@ namespace Game.Presentation.App
                 _online.ShotReceived -= OnShotReceived;
                 _online.ShotRequested -= OnShotRequested;
                 _online.SeatDisconnected -= OnSeatDisconnected;
+                _online.AimReceived -= OnAimReceived;
             }
 
             _app.CameraRig.Moved -= OnCameraMoved;
+            _app.CameraRig.Cinematic = 0f; // never leave the menu camera at the kill-cam angle
             _app.CameraRig.ShowWholeWorld();
             _app.CameraRig.SetCoveredScreen(0f, 0f);
             _app.Feedback.StopRumble();
@@ -356,7 +382,7 @@ namespace Game.Presentation.App
         private bool IsFollowedShell(int owner) => !_practice || _seats[owner] == SeatKind.LocalHuman;
 
         private void OnCameraMoved(Vector2 centre, float deltaTime) =>
-            _view.UpdateBackdrop(centre, FixConvert.ToFloat(_sim.Wind), deltaTime * _timeScale);
+            _view.UpdateBackdrop(FixConvert.ToFloat(_sim.Wind), deltaTime * _timeScale);
 
         /// <summary>
         /// Kill cam: when a shell is about to hit a tank it can destroy, time slows for a moment so everyone sees
@@ -364,15 +390,23 @@ namespace Game.Presentation.App
         /// </summary>
         private void UpdateSlowMotion(float deltaTime)
         {
-            if (!_practice && _slowTimer <= 0f && IsLethalShellClose()) _slowTimer = SlowMotionSeconds;
+            if (!_practice && _slowTimer <= 0f && IsLethalShellClose(out float headingX))
+            {
+                _slowTimer = SlowMotionSeconds;
+                _app.CameraRig.CinematicSide = headingX;
+            }
 
             _slowTimer -= deltaTime;
             float target = _slowTimer > 0f ? SlowMotionScale : 1f;
             _timeScale = Mathf.MoveTowards(_timeScale, target, deltaTime * 4f);
+            // The camera swings to the kill-cam angle for as long as time is slowed.
+            _app.CameraRig.Cinematic = _slowTimer > 0f ? 1f : 0f;
         }
 
-        private bool IsLethalShellClose()
+        /// <param name="headingX">The lethal shell's horizontal speed (its sign says which way it flies).</param>
+        private bool IsLethalShellClose(out float headingX)
         {
+            headingX = 1f;
             foreach (ProjectileState shell in _sim.Projectiles)
             {
                 int damage = WeaponCatalog.Get(shell.WeaponId).Damage;
@@ -382,7 +416,9 @@ namespace Game.Presentation.App
                     if (!tank.IsAlive || tank.Health > damage) continue;
                     // Only shells heading down towards the tank: not one just leaving its own barrel.
                     if (shell.AgeTicks < MatchSimulation.TicksPerSecond / 2 || shell.Velocity.Y > Fix64.Zero) continue;
-                    if (Vector2.Distance(position, FixConvert.ToVector2(MatchSimulation.CentreOf(tank))) < KillCamDistance) return true;
+                    if (Vector2.Distance(position, FixConvert.ToVector2(MatchSimulation.CentreOf(tank))) >= KillCamDistance) continue;
+                    headingX = FixConvert.ToFloat(shell.Velocity.X);
+                    return true;
                 }
             }
 
@@ -737,6 +773,47 @@ namespace Game.Presentation.App
         private void OnShotRequested(int seat, ShotCommand command) => _shotRequests.Add((seat, command));
 
         /// <summary>
+        /// Online: while a seat this machine plays is aiming (its player, or the host's CPUs), tells the others
+        /// where it's aiming, so their screens show the barrel, power and weapon live. Display only.
+        /// </summary>
+        private void ShareAim(float deltaTime)
+        {
+            if (!IsOnline || _sim.Phase != MatchPhase.AwaitingShot) return;
+            int seat = _sim.ActivePlayer;
+            bool mine = _seats[seat] == SeatKind.LocalHuman || (_seats[seat] == SeatKind.Cpu && HasCpuAuthority);
+            if (!mine) return;
+
+            _aimSendTimer -= deltaTime;
+            _aimResendTimer -= deltaTime;
+            AimState aim = _aims[seat];
+            var now = (seat, _sim.TurnNumber, aim.AngleDegrees, aim.PowerPercent, aim.WeaponId);
+            bool changed = now != _lastAimSent;
+            if (_aimSendTimer > 0f || (!changed && _aimResendTimer > 0f)) return;
+
+            _aimSendTimer = AimSendSeconds;
+            _aimResendTimer = AimResendSeconds;
+            _lastAimSent = now;
+            _online.SendAim(new AimPreview(seat, _sim.TurnNumber, aim.AngleDegrees, aim.PowerPercent, aim.WeaponId));
+        }
+
+        /// <summary>Another player's live aim: moves their barrel and fills their aim panel. Never the simulation.</summary>
+        private void OnAimReceived(AimPreview preview)
+        {
+            int seat = preview.Seat;
+            if (seat < 0 || seat >= _seats.Length || seat == _localSeat) return;
+            // Only the player whose turn it is, and only for this turn: a late preview from the last turn would
+            // otherwise swing a barrel after its shot.
+            if (_sim.Phase != MatchPhase.AwaitingShot || seat != _sim.ActivePlayer || preview.TurnNumber != _sim.TurnNumber) return;
+            if (_seats[seat] == SeatKind.Cpu && HasCpuAuthority) return; // the host's own CPUs are already shown here
+
+            AimState aim = _aims[seat];
+            aim.Angle = Mathf.Clamp(preview.AngleDegrees, ShotCommand.MinAngleDegrees, ShotCommand.MaxAngleDegrees);
+            aim.Power = Mathf.Clamp(preview.Power, ShotCommand.MinPower, ShotCommand.MaxPower);
+            aim.Facing = aim.Angle > 90f ? -1 : 1;
+            if (WeaponCatalog.IsValidId(preview.WeaponId)) aim.WeaponId = preview.WeaponId;
+        }
+
+        /// <summary>
         /// Host only. Approves at most one shot per turn: it must come from the active player's machine (or
         /// from the host for CPU seats) and be valid in the host's own simulation.
         /// </summary>
@@ -801,36 +878,36 @@ namespace Game.Presentation.App
                         StartGhost(e.PlayerIndex);
                         _view.TankFired(e.PlayerIndex);
                         _awaitingImpact[e.PlayerIndex] = true;
-                        _app.Sfx.Fire();
-                        FeedbackFor(e.PlayerIndex)?.Rumble(0.2f, 0.4f, 0.12f); // only the shooter feels the recoil
+                        _app.Sfx.Fire(at);
+                        FeedbackFor(e.PlayerIndex)?.Felt(0.2f, 0.4f, 0.12f); // only the shooter feels the recoil
                         break;
                     case SimEventKind.Exploded:
                         if (IsFollowedShell(e.PlayerIndex)) _director.Impact(at);
                         RecordImpact(e.PlayerIndex, at);
                         _view.Scorch(at, radius);
-                        _app.Sfx.Explosion(radius);
+                        _app.Sfx.Explosion(radius, at);
                         // In practice the dummies fire constantly: only the players' own shots shake and rumble.
                         if (!IsBackgroundEvent(e.PlayerIndex))
                         {
                             _app.CameraRig.Shake(radius * 0.08f);
                             if (radius >= 4f) _app.CameraRig.Punch(radius / 7f);
-                            _app.Feedback.Rumble(0.25f + radius * 0.07f, 0.2f + radius * 0.05f, 0.15f + radius * 0.03f);
+                            _app.Feedback.Felt(0.25f + radius * 0.07f, 0.2f + radius * 0.05f, 0.15f + radius * 0.03f);
                         }
                         break;
                     case SimEventKind.MoundRaised:
                         if (IsFollowedShell(e.PlayerIndex)) _director.Impact(at);
                         RecordImpact(e.PlayerIndex, at);
                         _view.Effects.Mound(at, radius);
-                        _app.Sfx.Mound();
+                        _app.Sfx.Mound(at);
                         break;
                     case SimEventKind.Bounced:
                         _view.Effects.Puff(at);
-                        _app.Sfx.Bounce();
-                        _app.Feedback.Rumble(0.05f, 0.3f, 0.06f);
+                        _app.Sfx.Bounce(at);
+                        _app.Feedback.Felt(0.05f, 0.3f, 0.06f);
                         break;
                     case SimEventKind.Split:
                         _view.Effects.Pop(at);
-                        _app.Sfx.Split();
+                        _app.Sfx.Split(at);
                         break;
                     case SimEventKind.TankDamaged:
                         if (e.SourceIndex >= 0 && e.SourceIndex != e.PlayerIndex)
@@ -841,22 +918,31 @@ namespace Game.Presentation.App
 
                         _lastFallSource = -1;
                         _view.Effects.DamageNumber(at, e.Amount, _tankColors[e.PlayerIndex]);
-                        FeedbackFor(e.PlayerIndex)?.Rumble(0.6f, 0.5f, 0.25f); // the player who got hit feels it
+                        FeedbackFor(e.PlayerIndex)?.Felt(0.6f, 0.5f, 0.25f); // the player who got hit feels it
                         break;
                     case SimEventKind.TankDestroyed:
-                        _view.Effects.BigExplosion(at);
-                        _view.Effects.Debris(at, _tankColors[e.PlayerIndex]);
-                        _app.Sfx.Destroyed();
+                        // Calm: the tank settles with a soft puff of smoke and goes dark. Lively: a full blast.
+                        if (Feel.Lively)
+                        {
+                            _view.Effects.BigExplosion(at);
+                            _view.Effects.Debris(at, _tankColors[e.PlayerIndex]);
+                        }
+                        else
+                        {
+                            _view.Effects.Puff(at);
+                            _view.Effects.Puff(at + Vector2.up * 1.2f);
+                        }
+                        _app.Sfx.Destroyed(at);
                         _app.CameraRig.Shake(IsBackgroundEvent(e.Amount) ? 0.4f : 1.2f);
                         if (!IsBackgroundEvent(e.Amount)) _app.CameraRig.Punch(1f);
-                        if (!IsBackgroundEvent(e.Amount)) _app.Feedback.Rumble(0.5f, 0.4f, 0.3f);
-                        FeedbackFor(e.PlayerIndex)?.Rumble(1f, 0.9f, 0.6f);
-                        FeedbackFor(e.Amount)?.Rumble(0.7f, 0.7f, 0.3f); // Amount is the shooter: reward the hit
+                        if (!IsBackgroundEvent(e.Amount)) _app.Feedback.Felt(0.5f, 0.4f, 0.3f);
+                        FeedbackFor(e.PlayerIndex)?.Felt(1f, 0.9f, 0.6f);
+                        FeedbackFor(e.Amount)?.Felt(0.7f, 0.7f, 0.3f); // Amount is the shooter: reward the hit
                         _hud.Notify(DestroyedLine(e.PlayerIndex, e.Amount), _tankColors[e.PlayerIndex]);
                         break;
                     case SimEventKind.TankRespawned:
                         _view.Effects.Mound(at, 2f);
-                        _app.Sfx.TurnStart();
+                        _app.Sfx.Respawn(at);
                         _hud.Notify($"{SeatName(e.PlayerIndex)} is back", _tankColors[e.PlayerIndex]);
                         break;
                     case SimEventKind.TurnStarted:
@@ -867,17 +953,17 @@ namespace Game.Presentation.App
                         _hud.Notify($"{UiFactory.Colorize(SeatName(e.PlayerIndex), _tankColors[e.PlayerIndex])}'s turn", _tankColors[e.PlayerIndex]);
                         break;
                     case SimEventKind.Burrowed:
-                        _app.Sfx.Mound();
+                        _app.Sfx.Mound(at);
                         break;
                     case SimEventKind.EchoArmed:
-                        _app.Sfx.Split();
+                        _app.Sfx.Split(at);
                         break;
                     case SimEventKind.Painted:
-                        _app.Sfx.Bounce();
+                        _app.Sfx.Bounce(at);
                         break;
                     case SimEventKind.Teleported:
-                        _app.Sfx.Confirm();
-                        FeedbackFor(e.PlayerIndex)?.Rumble(0.2f, 0.5f, 0.12f);
+                        _app.Sfx.Pickup(at);
+                        FeedbackFor(e.PlayerIndex)?.Felt(0.2f, 0.5f, 0.12f);
                         break;
                     case SimEventKind.CrateDropped:
                         _hud.Notify("Supply drop! Shoot it or drive over it", CrateGold);
@@ -888,8 +974,8 @@ namespace Game.Presentation.App
                     case SimEventKind.CrateCollected:
                         _cratesTaken[e.PlayerIndex]++;
                         _view.Effects.Pop(at + Vector2.up);
-                        _app.Sfx.Confirm();
-                        FeedbackFor(e.PlayerIndex)?.Rumble(0.3f, 0.6f, 0.15f);
+                        _app.Sfx.Pickup(at);
+                        FeedbackFor(e.PlayerIndex)?.Felt(0.3f, 0.6f, 0.15f);
                         _hud.Notify(CrateLine(e), _tankColors[e.PlayerIndex]);
                         break;
                     case SimEventKind.MatchEnded:
@@ -954,7 +1040,7 @@ namespace Game.Presentation.App
                     input.Feedback.SetLightColor(PlayerColors.Get(seat));
             }
 
-            if (activeIsLocal && !active.IsShared) active.Feedback.Rumble(0.25f, 0.25f, 0.12f);
+            if (activeIsLocal && !active.IsShared) active.Feedback.Felt(0.25f, 0.25f, 0.12f);
         }
 
         private void LightAllControllers()
@@ -1007,7 +1093,7 @@ namespace Game.Presentation.App
             if (!_resultsShown)
             {
                 _resultsShown = true;
-                _hud.ShowResults(BuildResults(), () => _app.Sfx.Split());
+                _hud.ShowResults(BuildResults(), _app.Sfx.Firework, _app.Sfx.Chime);
                 return; // ignore the press that may have fired the final shot
             }
 
@@ -1023,18 +1109,49 @@ namespace Game.Presentation.App
             }
         }
 
-        private void UpdatePaused(IInputSource input)
+        private void UpdatePaused(IInputSource input, float deltaTime)
         {
             // Esc is both Pause and Back on keyboards, so check Pause first: Esc resumes, Backspace quits.
             if (input.PausePressed || input.ConfirmPressed)
             {
                 _paused = false;
                 _hud.HideOverlay();
+                _hud.Scenic.Hide();
+                _hud.StepAside(false);
+                _app.CameraRig.Cinematic = 0f; // the normal camera direction takes over again next frame
+                return;
             }
-            else if (input.BackPressed)
+
+            if (input.BackPressed)
             {
                 QuitToMenu();
+                return;
             }
+
+            if (IsOnline) return;
+
+            if (input.NextWeaponPressed || input.PreviousWeaponPressed) _hud.Scenic.ToggleBreathing();
+            if (input.NextWeaponPressed || input.PreviousWeaponPressed || input.FirePressed ||
+                Mathf.Abs(input.AimAxis) > 0.2f || Mathf.Abs(input.PowerAxis) > 0.2f)
+                _hud.Scenic.Touch();
+
+            DriftCamera(deltaTime);
+            _hud.Update(deltaTime); // the normal update is skipped while paused offline
+        }
+
+        /// <summary>
+        /// A slow pan back and forth across the battlefield, about half its width in view, eased at both ends by the
+        /// sine and turned slightly towards the viewer for depth.
+        /// </summary>
+        private void DriftCamera(float deltaTime)
+        {
+            _pauseClock += deltaTime;
+            Vector2 world = _view.WorldSize;
+            float width = world.x * 0.55f;
+            float centre = world.x * 0.5f + world.x * 0.2f * Mathf.Sin(_pauseClock * 2f * Mathf.PI / DriftPeriod);
+            _app.CameraRig.Frame(new Rect(centre - width * 0.5f, 0f, width, world.y * 0.8f));
+            _app.CameraRig.CinematicSide = 1f;
+            _app.CameraRig.Cinematic = 0.35f;
         }
 
         private void QuitToMenu()
@@ -1043,9 +1160,15 @@ namespace Game.Presentation.App
             _app.ShowMenu();
         }
 
-        /// <summary>A few fun titles, each to the player who earned it most (ties and zeros earn nothing).</summary>
+        /// <summary>
+        /// A few fun titles, each to the player who earned it most (ties and zeros earn nothing). Calm: one card for
+        /// every player, so nobody leaves empty-handed: their first title won, otherwise something they did do.
+        /// </summary>
         private void AddAwards(List<ResultAward> awards)
         {
+            bool everyone = !Common.Feel.Lively;
+            var honoured = new HashSet<int>();
+
             void Award(string title, System.Func<int, int> score, string unit)
             {
                 int best = -1, bestScore = 0;
@@ -1059,6 +1182,7 @@ namespace Game.Presentation.App
                 }
 
                 if (best < 0 || tie) return;
+                if (everyone && !honoured.Add(best)) return;
                 awards.Add(new ResultAward { Title = title, Winner = ShortName(best), Color = _tankColors[best], Value = $"{bestScore} {unit}" });
             }
 
@@ -1066,6 +1190,16 @@ namespace Game.Presentation.App
             Award("SHARPSHOOTER", seat => _bestHit[seat], "in one hit");
             Award("GROUNDBREAKER", seat => _falls[seat], "falls caused");
             Award("SCAVENGER", seat => _cratesTaken[seat], "crates");
+            if (!everyone) return;
+
+            for (int seat = 0; seat < _sim.Tanks.Count; seat++)
+            {
+                if (_seats[seat] == SeatKind.Dummy || honoured.Contains(seat)) continue;
+                int damage = _sim.Tanks[seat].DamageDealt;
+                awards.Add(damage > 0
+                    ? new ResultAward { Title = "BRAVE EFFORT", Winner = ShortName(seat), Color = _tankColors[seat], Value = $"{damage} damage" }
+                    : new ResultAward { Title = "GOOD SPORT", Winner = ShortName(seat), Color = _tankColors[seat], Value = "played to the end" });
+            }
         }
 
         private ResultsData BuildResults()
@@ -1075,15 +1209,17 @@ namespace Game.Presentation.App
             if (winner >= 0)
             {
                 bool me = IsOnline && winner == _localSeat;
-                data.Headline = me ? "YOU WIN!" : $"PLAYER {winner + 1} WINS!";
+                data.Headline = Common.Feel.Lively
+                    ? me ? "YOU WIN!" : $"PLAYER {winner + 1} WINS!"
+                    : me ? "YOU WIN" : $"PLAYER {winner + 1} WINS";
                 data.Subtitle = SeatTag(winner) is var tag && tag.Length > 0 ? $"{PlayerColors.NameOf(winner)}  ·  {tag}" : PlayerColors.NameOf(winner);
                 data.Color = _tankColors[winner];
                 data.Celebrate = true;
             }
             else
             {
-                data.Headline = "DRAW!";
-                data.Subtitle = "Nobody left standing";
+                data.Headline = Common.Feel.Lively ? "DRAW!" : "A PEACEFUL DRAW";
+                data.Subtitle = Common.Feel.Lively ? "Nobody left standing" : "Everyone gave it their all";
                 data.Color = new Color(0.8f, 0.85f, 0.95f);
             }
 
@@ -1133,7 +1269,16 @@ namespace Game.Presentation.App
         }
 
         /// <summary>"Player 2", without colour tags: the results screen shows the colour as a swatch instead.</summary>
-        private string ShortName(int seat) => _seats[seat] == SeatKind.Dummy ? DummyName(seat) : $"Player {seat + 1}";
+        private string ShortName(int seat) =>
+            _seats[seat] == SeatKind.Dummy ? DummyName(seat) : ChosenName(seat) ?? $"Player {seat + 1}";
+
+        /// <summary>The name an online player typed in, or null (offline, CPUs, or none given).</summary>
+        private string ChosenName(int seat)
+        {
+            if (!IsOnline || _seats[seat] == SeatKind.Cpu || seat >= _playerNames.Length) return null;
+            string name = PlayerNameRules.Clean(_playerNames[seat]);
+            return name.Length > 0 ? name : null;
+        }
 
         private string SeatTag(int seat) =>
             _seats[seat] == SeatKind.Cpu ? "CPU"
@@ -1195,11 +1340,15 @@ namespace Game.Presentation.App
         private void FillAimPanels()
         {
             _aimPanels.Clear();
-            for (int seat = 0; seat < _seats.Length; seat++)
+            // While a shell flies the strip fades away: all eyes on the shot, and the bottom of the screen clear.
+            bool aiming = _practice || _sim.Phase == MatchPhase.AwaitingShot;
+            for (int seat = 0; aiming && seat < _seats.Length; seat++)
             {
-                if (!ShowsInHud(seat)) continue;
+                // Only whoever is aiming gets a strip (in practice, every local player); everyone else is in the
+                // chips at the top. That keeps the bottom of the screen to one slim strip, however many play.
+                if (!ShowsInHud(seat) || !HasTurn(seat)) continue;
                 AimPanelData panel = AimPanelFor(seat);
-                panel.Active = HasTurn(seat);
+                panel.Active = true;
                 panel.Alive = _sim.Tanks[seat].IsAlive;
                 if (!panel.Alive)
                 {
@@ -1230,7 +1379,7 @@ namespace Game.Presentation.App
                 string tag = SeatTag(seat);
                 _cards.Add(new PlayerCardData
                 {
-                    Name = _seats[seat] == SeatKind.Dummy ? DummyName(seat) : $"P{seat + 1} {PlayerColors.NameOf(seat)}",
+                    Name = _seats[seat] == SeatKind.Dummy ? DummyName(seat) : ChosenName(seat) ?? $"P{seat + 1} {PlayerColors.NameOf(seat)}",
                     Color = _tankColors[seat],
                     Health = tank.Health,
                     MaxHealth = tank.MaxHealth,
@@ -1254,7 +1403,7 @@ namespace Game.Presentation.App
 
             return new AimPanelData
             {
-                Title = $"Player {seat + 1}{who}",
+                Title = $"{ChosenName(seat) ?? $"Player {seat + 1}"}{who}",
                 Color = _tankColors[seat],
                 Angle = aim.AngleDegrees,
                 Power = aim.PowerPercent,
@@ -1283,7 +1432,7 @@ namespace Game.Presentation.App
             if (_seats[seat] == SeatKind.Dummy)
                 return UiFactory.Colorize(DummyName(seat), DummyColor);
 
-            string name = $"Player {seat + 1} ({PlayerColors.NameOf(seat)})";
+            string name = ChosenName(seat) ?? $"Player {seat + 1} ({PlayerColors.NameOf(seat)})";
             if (_seats[seat] == SeatKind.Cpu) name += " CPU";
             else if (IsOnline && seat == _localSeat) name += " - you";
             return UiFactory.Colorize(name, PlayerColors.Get(seat));

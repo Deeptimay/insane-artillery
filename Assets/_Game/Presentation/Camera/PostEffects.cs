@@ -35,13 +35,17 @@ namespace Game.Presentation.CameraControl
             Bloom bloom = profile.Add<Bloom>(true);
             // High threshold: the pale horizon, clouds and snow stay crisp; only near-white pixels bloom.
             bloom.threshold.Override(0.97f);
-            bloom.intensity.Override(0.7f);
-            bloom.scatter.Override(0.65f);
+            // A soft, wide glow: lamps, fireflies and the low sun get a gentle halo.
+            bloom.intensity.Override(0.6f);
+            bloom.scatter.Override(0.78f);
             bloom.highQualityFiltering.Override(true); // smooth, round glows; the frame cost is small next to the visual gain
 
             ColorAdjustments color = profile.Add<ColorAdjustments>(true);
-            color.contrast.Override(8f);
-            color.saturation.Override(10f);
+            // Restful grading: a touch of contrast and colour, slightly warm, never harsh.
+            color.contrast.Override(3f);
+            color.saturation.Override(4f);
+            WhiteBalance warmth = profile.Add<WhiteBalance>(true);
+            warmth.temperature.Override(6f);
         }
     }
 }

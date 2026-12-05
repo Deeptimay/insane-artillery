@@ -1,5 +1,6 @@
 using Game.Core.Rules;
 using Game.Core.Simulation;
+using Game.Platform;
 using Game.Presentation.App;
 using Game.Presentation.Common;
 using Game.Presentation.Terrain;
@@ -39,6 +40,11 @@ namespace Game.Presentation.UI
         private readonly RectTransform _panel;
         private readonly CanvasGroup _fade;
         private float _age;
+
+        // Left alone, the menu fades away so the landscape and the quiet demo battle fill the screen.
+        private const float IdleSeconds = 30f;
+        private float _idle;
+        private float _presence = 1f;   // 1 menu fully shown .. 0 stepped aside
 
         public MenuScreen(GameBootstrap app)
         {
@@ -102,12 +108,18 @@ namespace Game.Presentation.UI
             {
                 _prefs.vibration = !_prefs.vibration;
                 _app.Feedback.RumbleEnabled = _prefs.vibration;
-                _app.Feedback.Rumble(0.4f, 0.4f, 0.15f); // let the player feel the setting they just chose
+                _app.Feedback.Felt(0.4f, 0.4f, 0.15f); // let the player feel the setting they just chose
+            }));
+            _list.Add(new MenuRow(() => $"Feel: {(_prefs.lively ? "Lively" : "Calm")}", change: _ =>
+            {
+                // Calm: no shake, soft flashes and rounded sounds. Lively: the full punch.
+                _prefs.lively = !_prefs.lively;
+                Feel.Lively = _prefs.lively;
             }));
             _list.Add(new MenuRow(() => UiFactory.Colorize("<b>START MATCH</b>", new Color(0.55f, 1f, 0.55f)), activate: StartLocal));
             _list.Add(new MenuRow(() => " ", visible: () => true)); // spacer
-            _list.Add(new MenuRow(() => "Host online match", activate: () => { SavePrefs(); _app.ShowLobby(host: true, joinCode: null); }));
-            _list.Add(new MenuRow(() => "Join online match", activate: () => { SavePrefs(); _app.ShowJoinCode(); }));
+            _list.Add(new MenuRow(() => "Host online match", activate: () => { SavePrefs(); _app.ShowNameEntry(host: true); }));
+            _list.Add(new MenuRow(() => "Join online match", activate: () => { SavePrefs(); _app.ShowNameEntry(host: false); }));
             _list.Add(new MenuRow(() => "Quit", activate: _app.Quit));
             _list.Render();
         }
@@ -115,7 +127,9 @@ namespace Game.Presentation.UI
         public void Update(float deltaTime)
         {
             _backdrop.Update(deltaTime);
+            bool woke = UpdateIdle(deltaTime);
             Animate(deltaTime);
+            if (woke) return; // the press that brings the menu back shouldn't also change a setting
 
             bool changed = _list.Update(_app.Controls, out bool activated);
             if (activated) return; // the screen may have been replaced
@@ -135,13 +149,30 @@ namespace Game.Presentation.UI
             _backdrop.Dispose();
         }
 
+        /// <returns>True when this frame's input woke a faded menu (the input is then used up).</returns>
+        private bool UpdateIdle(float deltaTime)
+        {
+            IInputSource input = _app.Controls;
+            bool any = input.ConfirmPressed || input.BackPressed || input.PausePressed || input.FirePressed ||
+                       input.NextWeaponPressed || input.PreviousWeaponPressed || input.DeletePressed ||
+                       input.NavigatePressed != Vector2Int.zero ||
+                       Mathf.Abs(input.AimAxis) > 0.2f || Mathf.Abs(input.PowerAxis) > 0.2f;
+
+            bool woke = any && _presence < 0.9f;
+            _idle = any ? 0f : _idle + deltaTime;
+            // Fades out over a slow 4 s, comes back in half a second.
+            float target = _idle > IdleSeconds ? 0f : 1f;
+            _presence = Mathf.MoveTowards(_presence, target, deltaTime / (target < _presence ? 4f : 0.5f));
+            return woke;
+        }
+
         /// <summary>Entrance: fade in while the panel rises into place; afterwards the title gently breathes.</summary>
         private void Animate(float deltaTime)
         {
             _age += deltaTime;
             float t = Mathf.Clamp01(_age / IntroSeconds);
             float ease = 1f - Mathf.Pow(1f - t, 3f); // ease-out: fast start, soft landing
-            _fade.alpha = ease;
+            _fade.alpha = ease * _presence;
             _panel.anchoredPosition = new Vector2(0f, (1f - ease) * -60f);
 
             float breathe = 1f + Mathf.Sin(_age * 1.6f) * 0.015f;

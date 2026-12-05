@@ -14,7 +14,6 @@ namespace Game.Presentation.Common
         private static Sprite _shadedBox;
         private static Sprite _shadedBall;
         private static Sprite _cloud;
-        private static Sprite _farHills;
         private static Sprite _sky;
         private static Sprite _ring;
         private static Sprite _chevron;
@@ -48,7 +47,6 @@ namespace Game.Presentation.Common
         public static Sprite Cloud => _cloud != null ? _cloud : (_cloud = CreateCloud());
 
         /// <summary>White mountain silhouette fading out towards its base, 1 unit wide, 0.25 tall, pivot bottom-left.</summary>
-        public static Sprite FarHills => _farHills != null ? _farHills : (_farHills = CreateFarHills());
 
         /// <summary>Three-colour sky with a hazy horizon band, 1 unit square, pivot bottom-left.</summary>
         public static Sprite Sky => _sky != null ? _sky : (_sky = CreateSky());
@@ -522,33 +520,6 @@ namespace Game.Presentation.Common
             texture.SetPixels32(pixels);
             texture.Apply();
             return Sprite.Create(texture, new Rect(0, 0, width, height), new Vector2(0.5f, 0.5f), width / 2f);
-        }
-
-        private static Sprite CreateFarHills()
-        {
-            const int width = 1024, height = 256;
-            Texture2D texture = NewTexture(width, height);
-            texture.wrapMode = TextureWrapMode.Repeat;
-            var pixels = new Color32[width * height];
-            for (int x = 0; x < width; x++)
-            {
-                // Whole-number frequencies so the silhouette tiles seamlessly left to right.
-                float t = x / (float)width * Mathf.PI * 2f;
-                float h = 0.55f + 0.22f * Mathf.Sin(t * 2f + 0.7f) + 0.12f * Mathf.Sin(t * 5f + 2.1f)
-                          + 0.06f * Mathf.Sin(t * 11f + 0.3f) + 0.025f * Mathf.Sin(t * 23f + 1.9f)
-                          + 0.01f * Mathf.Sin(t * 61f + 0.8f) + 0.005f * Mathf.Sin(t * 137f + 2.4f); // crags and treelines
-                float top = h * height;
-                for (int y = 0; y < height; y++)
-                {
-                    float alpha = Mathf.Clamp01(top - y);
-                    float shade = Mathf.Lerp(0.88f, 1f, y / top);
-                    pixels[y * width + x] = new Color(shade, shade, shade, alpha);
-                }
-            }
-
-            texture.SetPixels32(pixels);
-            texture.Apply();
-            return Sprite.Create(texture, new Rect(0, 0, width, height), Vector2.zero, width);
         }
 
         private static Sprite CreateSky()

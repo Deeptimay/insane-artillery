@@ -14,6 +14,8 @@ namespace Game.Presentation.VFX
     /// A "particle" is just a sprite with a position, velocity, gravity, drag, lifetime and start/end size and
     /// colour. Layering several kinds with different speeds and lifetimes is what makes an explosion read as
     /// real: a fast bright core, a slower fireball, smoke that lingers and drifts, and debris that falls.
+    /// Blasts also flash a real light (<see cref="LightFlashes"/>) and throw solid 3D chunks
+    /// (<see cref="DebrisChunks"/>) that bounce on the ground's top.
     /// </remarks>
     public sealed class EffectsView
     {
@@ -61,6 +63,8 @@ namespace Game.Presentation.VFX
         private readonly List<Particle> _particles = new List<Particle>();
         private readonly List<Label> _labels = new List<Label>();
         private readonly Streak[] _streaks = new Streak[StreakCount];
+        private readonly LightFlashes _lights;
+        private readonly DebrisChunks _chunks;
         private int _nextParticle;
 
         public EffectsView(Transform parent, RectTransform uiParent, Camera camera)
@@ -68,6 +72,15 @@ namespace Game.Presentation.VFX
             _parent = parent;
             _uiParent = uiParent;
             _camera = camera;
+            _lights = new LightFlashes(parent);
+            _chunks = new DebrisChunks(parent);
+        }
+
+        /// <summary>Ground height at a world x, so thrown chunks land on the terrain.</summary>
+        public System.Func<float, float> GroundAt
+        {
+            get => _chunks.GroundAt;
+            set => _chunks.GroundAt = value;
         }
 
         /// <summary>The map's dirt colour: thrown earth and scorched ground match the landscape.</summary>
@@ -88,8 +101,8 @@ namespace Game.Presentation.VFX
             cool.a = 0f;
 
             // Core flash: very bright, very short.
-            Emit(ProceduralSprites.SoftDot, at, Vector2.zero, 0f, 0f, 0f, 0.18f, radius * 1.2f, radius * 3.2f,
-                Color.Lerp(hot, Color.white, 0.7f), WithAlpha(hot, 0f), 34);
+            Emit(ProceduralSprites.SoftDot, at, Vector2.zero, 0f, 0f, 0f, Common.Feel.Lively ? 0.18f : 0.3f, radius * 1.2f, radius * 3.2f,
+                Color.Lerp(hot, Color.white, Common.Feel.Lively ? 0.7f : 0.3f), WithAlpha(hot, 0f), 34);
 
             // Shockwave: a thin ring racing outwards, which sells the force of the blast.
             Shockwave(at, radius, Color.Lerp(hot, Color.white, 0.5f));
@@ -114,7 +127,13 @@ namespace Game.Presentation.VFX
 
             Sparks(at, 16, radius, hot);
             Dirt(at, 14, radius);
+
+            // The blast lights up the ground and tanks around it, in its own colour.
+            _lights.Flash(at, radius * 5f + 4f, 8f + radius * 3f, Color.Lerp(hot, Color.white, 0.2f), 0.45f);
         }
+
+        /// <summary>A tank firing: a quick warm light at the muzzle.</summary>
+        public void MuzzleFlash(Vector2 at) => _lights.Flash(at, 7f, 5f, new Color(1f, 0.8f, 0.45f), 0.15f);
 
         public void Shockwave(Vector2 at, float radius, Color color)
         {
@@ -218,17 +237,22 @@ namespace Game.Presentation.VFX
         }
 
         /// <summary>A tank being destroyed: a much bigger blast plus burning debris in the tank's colour.</summary>
-        public void BigExplosion(Vector2 at) => Explosion(at, 5f);
+        public void BigExplosion(Vector2 at)
+        {
+            Explosion(at, 5f);
+            _lights.Flash(at, 30f, 22f, new Color(1f, 0.7f, 0.35f), 0.9f); // a longer, wider glow on top
+        }
 
         public void Debris(Vector2 at, Color color)
         {
+            // Plates of hull and track, tumbling in 3D, bouncing and lying on the ground for a few seconds.
             Color dark = Color.Lerp(color, Color.black, 0.35f);
-            for (int i = 0; i < 9; i++)
+            Color burnt = new Color(0.16f, 0.14f, 0.13f);
+            for (int i = 0; i < 12; i++)
             {
                 var velocity = new Vector2(Random.Range(-12f, 12f), Random.Range(10f, 24f));
-                Emit(ProceduralSprites.ShadedBall, at, velocity, 28f, 0.3f, 0f, Random.Range(1.2f, 1.8f),
-                    Random.Range(0.35f, 0.7f), 0.3f, i % 3 == 0 ? dark : color, new Color(0.15f, 0.12f, 0.1f, 0.9f), 26,
-                    Random.Range(-720f, 720f));
+                Color piece = i % 3 == 0 ? dark : i % 4 == 1 ? burnt : color;
+                _chunks.Throw(at, velocity, piece, Random.Range(0.35f, 0.75f), Random.Range(3.5f, 5f), false);
             }
         }
 
@@ -276,6 +300,8 @@ namespace Game.Presentation.VFX
 
         public void Update(float deltaTime)
         {
+            _lights.Update(deltaTime);
+            _chunks.Update(deltaTime);
             foreach (Particle particle in _particles)
             {
                 if (!particle.Active) continue;
@@ -333,9 +359,9 @@ namespace Game.Presentation.VFX
         public void UpdateWindStreaks(float maxWind, float deltaTime)
         {
             float strength = maxWind > 0f ? Mathf.Clamp01(Mathf.Abs(Wind) / maxWind) : 0f;
-            float halfHeight = _camera.orthographicSize;
+            float halfHeight = CameraControl.CameraRig.HalfHeightAt(_camera);
             float halfWidth = halfHeight * _camera.aspect;
-            Vector2 centre = _camera.transform.position;
+            Vector2 centre = CameraControl.CameraRig.CentreAt(_camera);
 
             for (int i = 0; i < StreakCount; i++)
             {
@@ -390,8 +416,13 @@ namespace Game.Presentation.VFX
                 float angle = Random.Range(30f, 150f) * Mathf.Deg2Rad;
                 var velocity = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * Random.Range(7f, 18f) * Mathf.Sqrt(radius / 2f);
                 Color color = i % 2 == 0 ? DirtColor : dark;
-                Emit(SpriteFactory.Square, at, velocity, 32f, 0.4f, 0f, Random.Range(0.7f, 1.3f), Random.Range(0.25f, 0.5f), 0.2f,
-                    color, WithAlpha(color, 0.6f), 27, Random.Range(-540f, 540f));
+                // Every third piece is a solid clod that lands on the ground's top; the rest are fast flat specks.
+                if (i % 3 == 0)
+                    _chunks.Throw(at, velocity * 0.8f, color, Random.Range(0.25f, 0.45f) * Mathf.Sqrt(radius / 2f),
+                        Random.Range(1.8f, 2.6f), true);
+                else
+                    Emit(SpriteFactory.Square, at, velocity, 32f, 0.4f, 0f, Random.Range(0.7f, 1.3f), Random.Range(0.25f, 0.5f), 0.2f,
+                        color, WithAlpha(color, 0.6f), 27, Random.Range(-540f, 540f));
             }
         }
 

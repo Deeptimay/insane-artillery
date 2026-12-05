@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Game.Core.Simulation;
 using Game.Presentation.Common;
 using Unity.Collections;
@@ -12,6 +13,10 @@ namespace Game.Presentation.Terrain
     /// gets strata, speckle and pebbles, and the top gets grass, scrub, snow or sand ripples. Collision still uses
     /// Core's exact column heights.
     /// </summary>
+    /// <remarks>
+    /// The tiles are the cut-away front face of the ground, flat on the battlefield plane (z = 0). The lit 3D top
+    /// surface running back from it is <see cref="TerrainTopView"/>, kept in step column by column.
+    /// </remarks>
     public sealed class TerrainView : IDisposable
     {
         /// <summary>
@@ -52,6 +57,9 @@ namespace Game.Presentation.Terrain
         private readonly int _width;
         private readonly int _height;
         private readonly float _pixelsPerUnit;
+        private readonly TerrainTopView _top;
+        private readonly List<SpriteRenderer> _flat = new List<SpriteRenderer>();
+        private Color _bedrock;
 
         private readonly float[] _heights;      // per column, in pixels
         private readonly int[] _drawnTop;       // per pixel column: rows currently drawn (anything above is clear)
@@ -146,6 +154,7 @@ namespace Game.Presentation.Terrain
 
                 _sprites[t] = Sprite.Create(_tiles[t], new Rect(0, 0, tileWidth, _height), Vector2.zero, _pixelsPerUnit);
                 SpriteRenderer tile = SpriteFactory.CreateRenderer("Tile " + t, GameObject.transform, _sprites[t], Color.white, 0);
+                _flat.Add(tile);
                 tile.transform.localPosition = new Vector3(t * TilePixels / _pixelsPerUnit, 0f, 0f);
             }
 
@@ -156,11 +165,25 @@ namespace Game.Presentation.Terrain
             SpriteRenderer rock = SpriteFactory.CreateRenderer("Bedrock", GameObject.transform, SpriteFactory.Square, bedrock, 0);
             rock.transform.localPosition = new Vector3(worldWidth / 2f, -BedrockDepth / 2f, 0f);
             rock.transform.localScale = new Vector3(worldWidth * 3f, BedrockDepth, 1f);
+            _flat.Add(rock);
+            _bedrock = bedrock;
 
+            _top = new TerrainTopView(GameObject.transform, map.ColumnCount, FixConvert.ToFloat(map.ColumnWidth), palette, detail);
             Sync(map);
         }
 
         public GameObject GameObject { get; }
+
+        /// <summary>
+        /// Light of the moment on the ground's cut face. It's drawn flat (unlit), so it's tinted by hand to match
+        /// the lit 3D top: dimmer and bluer at night, warmer at sunset.
+        /// </summary>
+        public void SetTint(Color tint)
+        {
+            tint.a = 1f;
+            for (int i = 0; i < _flat.Count; i++)
+                _flat[i].color = _flat[i].sprite == SpriteFactory.Square ? _bedrock * tint : tint;
+        }
 
         /// <summary>
         /// Runtime-created textures aren't freed when their GameObject is destroyed, so free them here;
@@ -168,6 +191,7 @@ namespace Game.Presentation.Terrain
         /// </summary>
         public void Dispose()
         {
+            _top.Dispose();
             UnityEngine.Object.Destroy(GameObject);
             foreach (Sprite sprite in _sprites) UnityEngine.Object.Destroy(sprite);
             foreach (Texture2D tile in _tiles) UnityEngine.Object.Destroy(tile);
@@ -285,6 +309,15 @@ namespace Game.Presentation.Terrain
 
                 DrawColumn(x, pixels, x - tile * TilePixels, tileWidth);
             }
+
+            // The top surface samples the middle pixel of each column for scorch and paint.
+            for (int c = Mathf.Max(0, firstDirty - 1); c <= Mathf.Min(_heights.Length - 1, lastDirty + 1); c++)
+            {
+                int middle = c * PixelsPerColumn + PixelsPerColumn / 2;
+                _top.SetColumn(c, _heights[c] / _pixelsPerUnit, _scorch[middle], _paintTint[middle]);
+            }
+
+            _top.Apply();
 
             // Upload only the tiles that changed.
             for (int t = 0; t < _tiles.Length; t++)

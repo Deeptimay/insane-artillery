@@ -38,6 +38,8 @@ namespace Game.Platform.Desktop
         private readonly InputAction _drive;
         private readonly InputAction _fire;
         private readonly InputAction _flipAim;
+        private readonly InputAction _paste;
+        private readonly InputAction _delete;
         private readonly InputAction _nextWeapon;
         private readonly InputAction _previousWeapon;
         private readonly InputAction _navigate;
@@ -117,6 +119,16 @@ namespace Game.Platform.Desktop
             _back.AddBinding("<Keyboard>/escape");
             _back.AddBinding("<Keyboard>/backspace");
 
+            // "OneModifier" composite: fires only while the modifier is held when V goes down.
+            _paste = _map.AddAction("Paste", InputActionType.Button);
+            _paste.AddCompositeBinding("OneModifier").With("Modifier", "<Keyboard>/ctrl").With("Binding", "<Keyboard>/v");
+            _paste.AddCompositeBinding("OneModifier").With("Modifier", "<Keyboard>/leftMeta").With("Binding", "<Keyboard>/v");
+            _paste.AddCompositeBinding("OneModifier").With("Modifier", "<Keyboard>/rightMeta").With("Binding", "<Keyboard>/v");
+
+            _delete = _map.AddAction("Delete", InputActionType.Button);
+            _delete.AddBinding("<Keyboard>/backspace");
+            _delete.AddBinding("<Gamepad>/buttonWest");
+
             _pause = _map.AddAction("Pause", InputActionType.Button);
             _pause.AddBinding("<Gamepad>/start");
             _pause.AddBinding("<Keyboard>/escape");
@@ -148,6 +160,8 @@ namespace Game.Platform.Desktop
         public float DriveAxis => _drive.ReadValue<float>();
         public bool FirePressed => _fire.WasPressedThisFrame();
         public bool FlipAimPressed => _flipAim.WasPressedThisFrame();
+        public bool PastePressed => _paste.WasPressedThisFrame();
+        public bool DeletePressed => _delete.WasPressedThisFrame();
         public bool NextWeaponPressed => _nextWeapon.WasPressedThisFrame();
         public bool PreviousWeaponPressed => _previousWeapon.WasPressedThisFrame();
         public bool ConfirmPressed => _confirm.WasPressedThisFrame();

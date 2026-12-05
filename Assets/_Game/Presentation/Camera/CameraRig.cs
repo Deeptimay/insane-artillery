@@ -7,6 +7,12 @@ namespace Game.Presentation.CameraControl
     /// <see cref="Frame"/> every frame with the area worth showing, and the camera glides there: position and
     /// zoom are smoothed so cuts never feel jarring. It never shows past the map's sides or below the ground.
     /// </summary>
+    /// <remarks>
+    /// The camera is a perspective camera tilted slightly down at the battlefield, which is the plane z = 0 where
+    /// the simulation happens. "Size" everywhere below is what it was for the old orthographic camera: half the
+    /// visible height measured on that plane. Zooming moves the camera nearer or further (a dolly), so things at
+    /// other depths (the terrain's top surface, the hills, the clouds) shift and scale with real perspective.
+    /// </remarks>
     public sealed class CameraRig
     {
         public static readonly Color SkyTop = new Color(0.36f, 0.58f, 0.86f);
@@ -21,7 +27,20 @@ namespace Game.Presentation.CameraControl
         private const float GroundMargin = 2f;     // how far below y = 0 the view may reach
         private const float SkyHeadroom = 1.3f;    // the sky art covers up to 1.3x the map height
 
+        /// <summary>Vertical field of view. Narrow, so the battlefield reads like the old flat view, with depth.</summary>
+        public const float FieldOfView = 30f;
+
+        /// <summary>Degrees the camera looks down: enough to see the top of the ground running back.</summary>
+        public const float Pitch = 7f;
+
+        // Kill cam: the camera swings round and drops lower, so the 3D world shows its depth at the big moment.
+        private const float CinematicYaw = 14f;
+        private const float CinematicPitch = 2f;
+        private const float CinematicZoom = 0.85f;
+        private const float CinematicBlendPerSecond = 2.5f;
+
         private Vector2 _worldSize = new Vector2(160, 100);
+        private float _cinematic;
         private float _shake;
         private float _punch;
         private Rect? _focus;
@@ -40,11 +59,20 @@ namespace Game.Presentation.CameraControl
 
         public Camera Camera { get; }
 
-        /// <summary>Raised at the end of each Update with the smoothed centre and the frame time (for parallax).</summary>
+        /// <summary>Raised at the end of each Update with the smoothed centre and the frame time.</summary>
         public event System.Action<Vector2, float> Moved;
 
         /// <summary>The smoothed centre of the view, before shake: parallax layers follow this.</summary>
         public Vector2 Position => _position;
+
+        /// <summary>
+        /// 0 = the normal straight-on view, 1 = the kill-cam angle. The camera blends towards it smoothly; set it
+        /// back to 0 when the moment is over.
+        /// </summary>
+        public float Cinematic { get; set; }
+
+        /// <summary>Which way the kill cam swings: +1 to look along a shell flying right, -1 for one flying left.</summary>
+        public float CinematicSide { get; set; } = 1f;
 
         /// <summary>Smallest view height (world units) the director may zoom to.</summary>
         public float MinViewHeight { get; set; } = 30f;
@@ -60,11 +88,19 @@ namespace Game.Presentation.CameraControl
 
             if (Object.FindAnyObjectByType<AudioListener>() == null) camera.gameObject.AddComponent<AudioListener>();
 
-            camera.orthographic = true;
+            camera.orthographic = false;
+            camera.fieldOfView = FieldOfView;
             camera.clearFlags = CameraClearFlags.SolidColor;
             camera.backgroundColor = SkyTop;
-            camera.nearClipPlane = 0.1f;
-            camera.farClipPlane = 100f;
+            camera.nearClipPlane = 0.5f;
+            camera.farClipPlane = 3000f; // the sky and far hills sit hundreds of units behind the battlefield
+            camera.transform.rotation = Quaternion.Euler(Pitch, 0f, 0f);
+            // Sprites with the same sorting order are ordered by distance from the camera. A perspective camera
+            // measures that from its position, so the order of overlapping parts (a wheel's hub and spokes, two
+            // tanks side by side) would swap as the camera pans: flicker. Measuring depth along z only keeps
+            // everything on the battlefield plane tied, exactly as it was with the flat camera.
+            camera.transparencySortMode = TransparencySortMode.CustomAxis;
+            camera.transparencySortAxis = Vector3.forward;
             return new CameraRig(camera);
         }
 
@@ -93,10 +129,10 @@ namespace Game.Presentation.CameraControl
         /// <summary>Go back to showing the whole map (smoothly).</summary>
         public void ShowWholeWorld() => _focus = null;
 
-        public void Shake(float amount) => _shake = Mathf.Max(_shake, amount);
+        public void Shake(float amount) => _shake = Mathf.Max(_shake, amount * Common.Feel.Motion);
 
         /// <summary>A quick zoom-in that springs back: makes a big hit land. 1 = strong (about 7% closer).</summary>
-        public void Punch(float amount) => _punch = Mathf.Max(_punch, Mathf.Clamp01(amount));
+        public void Punch(float amount) => _punch = Mathf.Max(_punch, Mathf.Clamp01(amount * Common.Feel.Motion));
 
         public void Update(float deltaTime)
         {
@@ -141,17 +177,59 @@ namespace Game.Presentation.CameraControl
 
             // The punch is applied on top of the smoothed zoom, so it's instant in and eases out on its own.
             _punch = Mathf.Max(0f, _punch - PunchDecayPerSecond * deltaTime);
-            Camera.orthographicSize = _size * (1f - PunchStrength * _punch * _punch);
+            float size = _size * (1f - PunchStrength * _punch * _punch);
+            _cinematic = deltaTime <= 0f
+                ? Cinematic
+                : Mathf.MoveTowards(_cinematic, Mathf.Clamp01(Cinematic), CinematicBlendPerSecond * deltaTime);
+            float cinematic = Mathf.SmoothStep(0f, 1f, _cinematic); // ease in and out of the swing
+            size *= Mathf.Lerp(1f, CinematicZoom, cinematic);
 
             _shake = Mathf.Max(0f, _shake - _shake * ShakeDecayPerSecond * deltaTime - 0.01f * deltaTime);
             // Shake is scaled by zoom so a close-up doesn't shake far more on screen than the wide view.
             float shakeScale = _size / Mathf.Max(1f, fullSize);
             Vector2 offset = _shake > 0.001f ? Random.insideUnitCircle * (_shake * Mathf.Lerp(0.6f, 1f, shakeScale)) : Vector2.zero;
-            Camera.transform.position = new Vector3(_position.x + offset.x, _position.y + offset.y, -10f);
+            // Stand back far enough that the plane z = 0 shows `size` above and below the centre, looking down by
+            // Pitch at the point being framed.
+            float distance = size / Mathf.Tan(FieldOfView * 0.5f * Mathf.Deg2Rad);
+            Quaternion look = Quaternion.Euler(Mathf.Lerp(Pitch, CinematicPitch, cinematic),
+                CinematicYaw * cinematic * Mathf.Sign(CinematicSide), 0f);
+            var target = new Vector3(_position.x + offset.x, _position.y + offset.y, 0f);
+            Camera.transform.SetPositionAndRotation(target - look * Vector3.forward * distance, look);
             Moved?.Invoke(_position, deltaTime);
         }
 
-        /// <summary>Orthographic size that fits the whole world on screen at the current aspect.</summary>
+        /// <summary>Half the visible height, in world units, on the plane at depth <paramref name="z"/>.</summary>
+        /// <remarks>Works for either projection, so views can size themselves to whatever is on screen.</remarks>
+        public static float HalfHeightAt(Camera camera, float z = 0f)
+        {
+            if (camera.orthographic) return camera.orthographicSize;
+            Vector3 forward = camera.transform.forward;
+            float along = (z - camera.transform.position.z) / Mathf.Max(0.01f, forward.z); // distance along the view
+            return Mathf.Max(0.01f, along) * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+        }
+
+        /// <summary>The point on the plane at depth <paramref name="z"/> at the centre of the screen.</summary>
+        public static Vector2 CentreAt(Camera camera, float z = 0f)
+        {
+            Vector3 position = camera.transform.position;
+            if (camera.orthographic) return position;
+            Vector3 forward = camera.transform.forward;
+            float along = (z - position.z) / Mathf.Max(0.01f, forward.z);
+            return position + forward * along;
+        }
+
+        /// <summary>
+        /// The point on the plane at depth <paramref name="z"/> seen at a viewport position ((0, 0) bottom-left,
+        /// (1, 1) top-right). Exact, unlike <see cref="HalfHeightAt"/>, which ignores the slight tilt of the view.
+        /// </summary>
+        public static Vector2 PointAt(Camera camera, Vector2 viewport, float z = 0f)
+        {
+            Ray ray = camera.ViewportPointToRay(new Vector3(viewport.x, viewport.y, 0f));
+            float t = Mathf.Abs(ray.direction.z) > 0.0001f ? (z - ray.origin.z) / ray.direction.z : 0f;
+            return ray.origin + ray.direction * Mathf.Max(0f, t);
+        }
+
+        /// <summary>Size that fits the whole world on screen at the current aspect.</summary>
         private float FullSize()
         {
             float halfHeightNeeded = _worldSize.y / 2f;

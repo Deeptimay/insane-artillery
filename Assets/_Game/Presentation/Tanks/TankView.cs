@@ -6,14 +6,22 @@ using UnityEngine;
 namespace Game.Presentation.Tanks
 {
     /// <summary>
-    /// A tank built from shaded generated shapes: tracks and wheels, hull, dome, barrel, health bar and a marker.
+    /// A 3D tank built from lit primitive shapes (tracks, wheels, hull, dome, barrel) that casts real shadows,
+    /// plus a health bar, marker and aim guide drawn as flat sprites on the battlefield plane.
     /// It copies the simulation's state; the only things it adds are smoothing (falling into a crater, the barrel
     /// swinging) and the aim guide, which starts at the exact point and direction the simulation fires from.
     /// </summary>
+    /// <remarks>
+    /// The body sits just behind the battlefield plane (z from <see cref="FrontZ"/> back), on the ground's 3D top.
+    /// Everything drawn on the plane itself (explosions, the guide, the muzzle flash, the cut-away front of the
+    /// ground) is therefore in front of it, exactly as it was when the tank was flat.
+    /// </remarks>
     public sealed class TankView
     {
         private const float HullWidth = 3f;
-        private const float HealthBarWidth = 3f;
+        private const float HealthBarWidth = 2.4f;
+        private const float HealthBarHeight = 0.16f;
+        private const float HitShowSeconds = 2.5f;    // a hit brings the faint health bar up to full for this long
         private const float FallSpeed = 25f;
         private const float BarrelEase = 30f;          // higher = barrel catches up with the aim faster
         private const int GuideDots = 10;
@@ -29,14 +37,31 @@ namespace Game.Presentation.Tanks
         private const float RecoilDistance = 0.45f;
         private const float RecoilSeconds = 0.25f;
         private const int PuffCount = 10;
+        private const float FrontZ = 0.1f;             // the tank's front face, just behind the battlefield plane
+        private const float Depth = 2.1f;
+        private const float TrackSpan = 3.3f;          // between the drive sprocket and idler centres
+        private const float TurretTurnRate = 7f;
+        private const float AntennaStiffness = 140f;
+        private const float AntennaDamping = 5f;
+        private const float MidZ = FrontZ + Depth / 2f;
+        // Smoke rises from behind the body. On the battlefield plane it would be in front of the 3D tank and smear
+        // dark blobs across its face (as flat sprites, the puffs were simply drawn under the body).
+        private const float PuffZ = FrontZ + Depth + 0.2f;
 
         private readonly Transform _root;
         private readonly Transform _barrelPivot;
         private readonly Transform _body;
         private readonly SpriteRenderer _shadow;
-        private readonly Transform _barrel;
+        private Transform _barrel;
         private readonly SpriteRenderer _flash;
         private readonly List<Transform> _wheels = new List<Transform>();
+        private Transform _turret;
+        private Transform _antenna;
+        private float _turretYaw;
+        private float _antennaAngle;
+        private float _antennaSpeed;
+        private readonly SpriteRenderer[] _lampGlow = new SpriteRenderer[2];
+        private readonly SpriteRenderer[] _lampPool = new SpriteRenderer[2];
         private readonly Puff[] _puffs = new Puff[PuffCount];
         private float _displayX;
         private bool _snapNext;
@@ -45,9 +70,17 @@ namespace Game.Presentation.Tanks
         private float _puffTimer;
         private float _turretHeight;
         private readonly float _idlePhase;
-        private readonly List<(SpriteRenderer part, Color baseColor)> _tinted = new List<(SpriteRenderer, Color)>();
+        private readonly List<(Renderer part, Color baseColor)> _tinted = new List<(Renderer, Color)>();
+        private bool _shownAlive = true;
         private readonly Transform _healthFill;
+        private readonly SpriteRenderer _healthFillRenderer;
+        private readonly SpriteRenderer _healthBack;
+        private readonly Transform _healthLoss;
+        private readonly SpriteRenderer _healthLossRenderer;
         private readonly GameObject _healthBar;
+        private int _lastHealth = -1;
+        private float _hitShow;
+        private float _shownLoss;
         private readonly Transform _marker;
         private readonly Transform _guide;
         private readonly SpriteRenderer[] _guideDots = new SpriteRenderer[GuideDots];
@@ -75,54 +108,20 @@ namespace Game.Presentation.Tanks
             _body.SetParent(_root, false);
             _body.localPosition = new Vector3(0f, _turretHeight, 0f);
 
-            Color dark = Color.Lerp(color, Color.black, 0.45f);
-            var wheel = new Color(0.22f, 0.22f, 0.24f);
-            var hub = new Color(0.62f, 0.62f, 0.66f);
+            // Contact shadow on the ground under the tank: darkens the ground where the sun's shadow can't reach
+            // (right underneath). It's on the root (not the tilting body) so it always lies along the ground,
+            // flat on the ground's top rather than standing on the battlefield plane.
+            _shadow = SpriteFactory.CreateRenderer("GroundShadow", _root, ProceduralSprites.SoftDot, new Color(0f, 0f, 0f, 0.4f), 10);
+            _shadow.transform.localScale = new Vector3(4.8f, Depth + 1.2f, 1f);
 
-            // Shaded sprites are grey-scale, so a tint above 1 brings back the full player colour on lit areas.
-            Color hullTint = color * 1.12f;
-            hullTint.a = 1f;
-
-            // Soft contact shadow on the ground: the strongest single cue that the tank sits on the terrain.
-            // It's on the root (not the tilting body) so it always lies along the ground.
-            _shadow = SpriteFactory.CreateRenderer("GroundShadow", _root, ProceduralSprites.SoftDot, new Color(0f, 0f, 0f, 0.45f), 10);
-            _shadow.transform.localPosition = new Vector3(0f, 0.05f, 0f);
-            _shadow.transform.localScale = new Vector3(4.4f, 0.9f, 1f);
-
-            Box("Tracks", dark, 11, new Vector2(0f, 0.32f), new Vector2(3.4f, 0.64f));
-            for (int i = 0; i < 4; i++)
-            {
-                float x = -1.2f + i * 0.8f;
-                Transform wheelTransform = Ball("Wheel", wheel, 12, new Vector2(x, 0.3f), 0.5f);
-                // A spoke makes rotation visible (a plain disc looks the same at every angle).
-                SpriteRenderer spoke = SpriteFactory.CreateRenderer("Spoke", wheelTransform, SpriteFactory.Square, hub, 13);
-                spoke.transform.localScale = new Vector3(0.75f, 0.16f, 1f);
-                _tinted.Add((spoke, hub));
-                Ball("Hub", hub, 13, new Vector2(x, 0.3f), 0.18f);
-                _wheels.Add(wheelTransform);
-            }
-
-            Box("Hull", hullTint, 14, new Vector2(0f, 0.82f), new Vector2(HullWidth, 0.62f));
-            // The dome is centred on the simulation's turret point, so the barrel visibly turns about its middle.
-            float turretHeight = _turretHeight;
-            Ball("Dome", hullTint, 13, new Vector2(0f, turretHeight), 1.55f);
-
+            BuildHull(color);
+            BuildTurret(color);
             _barrelPivot = new GameObject("BarrelPivot").transform;
             _barrelPivot.SetParent(_root, false);
-            _barrelPivot.localPosition = new Vector3(0f, turretHeight, 0f);
-            float barrelLength = FixConvert.ToFloat(MatchSimulation.BarrelLength);
-            _barrelLength = barrelLength;
-            // The barrel and muzzle sit on their own transform so they can slide back on recoil.
-            _barrel = new GameObject("Gun").transform;
-            _barrel.SetParent(_barrelPivot, false);
-            SpriteRenderer barrel = SpriteFactory.CreateRenderer("Barrel", _barrel, ProceduralSprites.ShadedBox, dark, 12);
-            ProceduralSprites.MakeSliced(barrel, new Vector2(barrelLength, 0.36f));
-            barrel.transform.localPosition = new Vector3(barrelLength / 2f, 0f, 0f);
-            _tinted.Add((barrel, dark));
-            SpriteRenderer muzzle = SpriteFactory.CreateRenderer("Muzzle", _barrel, ProceduralSprites.ShadedBox, dark, 12);
-            ProceduralSprites.MakeSliced(muzzle, new Vector2(0.4f, 0.5f));
-            muzzle.transform.localPosition = new Vector3(barrelLength - 0.2f, 0f, 0f);
-            _tinted.Add((muzzle, dark));
+            _barrelPivot.localPosition = new Vector3(0f, _turretHeight, 0f);
+            _barrelLength = FixConvert.ToFloat(MatchSimulation.BarrelLength);
+            BuildGun(color, _barrelLength);
+            float barrelLength = _barrelLength;
 
             _flash = SpriteFactory.CreateRenderer("MuzzleFlash", _barrelPivot, ProceduralSprites.ShadedBall, new Color(1f, 0.85f, 0.4f, 0f), 21);
             _flash.transform.localPosition = new Vector3(barrelLength + 0.35f, 0f, 0f);
@@ -136,11 +135,15 @@ namespace Game.Presentation.Tanks
 
             _healthBar = new GameObject("HealthBar");
             _healthBar.transform.SetParent(_root, false);
-            _healthBar.transform.localPosition = new Vector3(0f, 3.4f, 0f);
-            SpriteRenderer back = SpriteFactory.CreateRenderer("Back", _healthBar.transform, SpriteFactory.Square, new Color(0f, 0f, 0f, 0.6f), 15);
-            back.transform.localScale = new Vector3(HealthBarWidth + 0.2f, 0.45f, 1f);
-            _healthFill = SpriteFactory.CreateRenderer("Fill", _healthBar.transform, SpriteFactory.Square, new Color(0.4f, 0.9f, 0.4f), 16).transform;
-            _healthFill.localScale = new Vector3(HealthBarWidth, 0.3f, 1f);
+            // A thin line over the tank: faint most of the time (the battlefield comes first), bright on this tank's
+            // turn and for a moment after a hit, when a pale piece shows what was just lost before it drains away.
+            _healthBar.transform.localPosition = new Vector3(0f, 3.3f, 0f);
+            _healthBack = SpriteFactory.CreateRenderer("Back", _healthBar.transform, SpriteFactory.Square, new Color(0f, 0f, 0f, 0.5f), 15);
+            _healthBack.transform.localScale = new Vector3(HealthBarWidth + 0.12f, HealthBarHeight + 0.1f, 1f);
+            _healthLossRenderer = SpriteFactory.CreateRenderer("Loss", _healthBar.transform, SpriteFactory.Square, Color.white, 16);
+            _healthLoss = _healthLossRenderer.transform;
+            _healthFillRenderer = SpriteFactory.CreateRenderer("Fill", _healthBar.transform, SpriteFactory.Square, Color.green, 17);
+            _healthFill = _healthFillRenderer.transform;
 
             // Turn marker: an arrow in the player's colour pointing down at the tank.
             Color markerTint = Color.Lerp(color, Color.white, 0.25f);
@@ -226,12 +229,12 @@ namespace Game.Presentation.Tanks
             float idle = tank.IsAlive ? Mathf.Sin(time * 9f + _idlePhase) * 0.015f : 0f;
             _body.localPosition = new Vector3(0f, _turretHeight + idle, 0f);
             _body.localRotation = Quaternion.Euler(0f, 0f, _tilt);
-            _shadow.transform.localRotation = Quaternion.Euler(0f, 0f, _tilt);
+            _shadow.transform.localRotation = Quaternion.Euler(0f, 0f, _tilt) * Quaternion.Euler(90f, 0f, 0f);
             // Airborne (falling into a crater): the shadow stays on the ground below, smaller and fainter.
             float lift = Mathf.Max(0f, _displayY - groundAt(_displayX));
-            _shadow.transform.localPosition = new Vector3(0f, 0.05f - lift, 0f);
+            _shadow.transform.localPosition = new Vector3(0f, 0.04f - lift, MidZ);
             float fade = Mathf.Clamp01(1f - lift / 6f);
-            _shadow.color = new Color(0f, 0f, 0f, 0.45f * fade);
+            _shadow.color = new Color(0f, 0f, 0f, 0.4f * fade);
 
             // Recoil: the gun snaps back and eases forward again.
             _recoil = Mathf.MoveTowards(_recoil, 0f, deltaTime / RecoilSeconds);
@@ -246,11 +249,9 @@ namespace Game.Presentation.Tanks
             _shownAngle = Mathf.Lerp(_shownAngle, aimAngle, 1f - Mathf.Exp(-BarrelEase * deltaTime));
             if (Mathf.Abs(_shownAngle - aimAngle) < 0.01f) _shownAngle = aimAngle;
             _barrelPivot.localRotation = Quaternion.Euler(0f, 0f, _shownAngle);
+            UpdateDetails(tank, moved, deltaTime);
 
-            float health = tank.MaxHealth > 0 ? tank.Health / (float)tank.MaxHealth : 0f;
-            _healthFill.localScale = new Vector3(HealthBarWidth * health, 0.3f, 1f);
-            _healthFill.localPosition = new Vector3(-HealthBarWidth * (1f - health) / 2f, 0f, 0f);
-            _healthBar.SetActive(tank.IsAlive);
+            UpdateHealthBar(tank, isActive, deltaTime);
 
             bool showAim = isActive && tank.IsAlive && !tank.IsDummy;
             _marker.gameObject.SetActive(showAim);
@@ -259,18 +260,58 @@ namespace Game.Presentation.Tanks
             _guide.gameObject.SetActive(showAim);
             if (showAim) PlaceGuide(aimPower, time);
 
-            // Wrecks go dark; full alpha is kept so the scorched hull still hides what's behind it.
-            Color tint = tank.IsAlive ? Color.white : new Color(0.3f, 0.3f, 0.3f, 1f);
-            foreach ((SpriteRenderer part, Color baseColor) in _tinted) part.color = baseColor * tint;
+            // Wrecks go dark. Only recoloured when that changes: it's a property block per part.
+            if (tank.IsAlive != _shownAlive)
+            {
+                _shownAlive = tank.IsAlive;
+                Color tint = tank.IsAlive ? Color.white : new Color(0.3f, 0.3f, 0.3f, 1f);
+                foreach ((Renderer part, Color baseColor) in _tinted) MeshFactory.SetColor(part, baseColor * tint);
+            }
 
             _barrelPivot.gameObject.SetActive(tank.IsAlive);
         }
+
+        private void UpdateHealthBar(TankState tank, bool isActive, float deltaTime)
+        {
+            float health = tank.MaxHealth > 0 ? Mathf.Clamp01(tank.Health / (float)tank.MaxHealth) : 0f;
+            if (_lastHealth >= 0 && tank.Health < _lastHealth) _hitShow = HitShowSeconds;
+            if (_lastHealth < 0) _shownLoss = health;
+            _lastHealth = tank.Health;
+            _hitShow = Mathf.Max(0f, _hitShow - deltaTime);
+
+            // The lost piece holds a moment, then drains down to the new health.
+            if (_hitShow < HitShowSeconds - 0.5f) _shownLoss = Mathf.MoveTowards(_shownLoss, health, deltaTime * 0.6f);
+            _shownLoss = Mathf.Max(_shownLoss, health);
+
+            _healthBar.SetActive(tank.IsAlive);
+            if (!tank.IsAlive) return;
+            float show = Mathf.Max(isActive ? 1f : 0f, Mathf.Clamp01(_hitShow / 0.6f), health < 0.3f ? 0.8f : 0f);
+            float alpha = Mathf.Lerp(0.38f, 1f, show);
+
+            SetBar(_healthFill, health);
+            SetBar(_healthLoss, _shownLoss);
+            Color color = UI.MatchHud.HealthColor(health);
+            _healthFillRenderer.color = new Color(color.r, color.g, color.b, alpha);
+            _healthLossRenderer.color = new Color(1f, 1f, 1f, alpha * 0.75f);
+            _healthBack.color = new Color(0f, 0f, 0f, 0.45f * alpha);
+        }
+
+        /// <summary>Sizes a bar from the left edge.</summary>
+        private static void SetBar(Transform bar, float fraction)
+        {
+            bar.localScale = new Vector3(HealthBarWidth * fraction, HealthBarHeight, 1f);
+            bar.localPosition = new Vector3(-HealthBarWidth * (1f - fraction) / 2f, 0f, 0f);
+        }
+
+        /// <summary>The end of the barrel on the battlefield plane, where shells leave.</summary>
+        public Vector2 Muzzle => _barrelPivot.TransformPoint(new Vector3(_barrelLength + 0.3f, 0f, 0f));
 
         /// <summary>Call when this tank fires: barrel recoil, muzzle flash and a puff of smoke.</summary>
         public void Fire()
         {
             _recoil = 1f;
-            Vector3 muzzle = _barrelPivot.TransformPoint(new Vector3(_barrelLength + 0.3f, 0f, 0f));
+            _antennaSpeed += _shownAngle > 90f ? 260f : -260f; // the blast throws the antenna back
+            Vector3 muzzle = Muzzle;
             for (int i = 0; i < 3; i++)
                 SpawnPuff(muzzle, new Vector2(Random.Range(-0.8f, 0.8f), Random.Range(0.4f, 1.4f)), 0.9f, new Color(0.85f, 0.85f, 0.85f, 0.7f));
         }
@@ -297,7 +338,7 @@ namespace Game.Presentation.Tanks
                 {
                     // Exhaust from the back of the hull, drifting opposite to the direction of travel.
                     float back = moved > 0f ? -1.5f : 1.5f;
-                    Vector3 at = _body.TransformPoint(new Vector3(back, -0.25f, 0f));
+                    Vector3 at = _body.TransformPoint(new Vector3(-1.3f, 1.2f - _turretHeight, 0f));
                     SpawnPuff(at, new Vector2(back * 0.4f, 0.8f), 0.55f, new Color(0.55f, 0.52f, 0.48f, 0.55f));
                     _puffTimer = 0.09f;
                 }
@@ -334,7 +375,7 @@ namespace Game.Presentation.Tanks
             foreach (Puff puff in _puffs)
             {
                 if (puff.Renderer.gameObject.activeSelf) continue;
-                puff.Renderer.transform.position = worldPosition;
+                puff.Renderer.transform.position = new Vector3(worldPosition.x, worldPosition.y, PuffZ);
                 puff.Velocity = velocity;
                 puff.Age = 0f;
                 puff.Life = 1.1f;
@@ -381,22 +422,197 @@ namespace Game.Presentation.Tanks
             _reticle.rotation = Quaternion.identity;
         }
 
-        // Body parts are placed in tank space (y = 0 at the base) and parented to the tilting body.
-        private void Box(string name, Color color, int order, Vector2 position, Vector2 size)
+        private static readonly Color Metal = new Color(0.27f, 0.28f, 0.30f);
+        private static readonly Color Rubber = new Color(0.12f, 0.12f, 0.13f);
+        private static readonly Color Steel = new Color(0.55f, 0.56f, 0.6f);
+        private static readonly Color LampColor = new Color(1f, 0.93f, 0.75f);
+        private static readonly Color TailColor = new Color(1f, 0.2f, 0.15f);
+
+        /// <summary>
+        /// Running gear and hull: long tracks with a toothed sprocket at each end and five road wheels, armour
+        /// skirts over their tops, a low hull with sloped plates front and back, exhausts and lamps.
+        /// </summary>
+        private void BuildHull(Color color)
         {
-            SpriteRenderer renderer = SpriteFactory.CreateRenderer(name, _body, ProceduralSprites.ShadedBox, color, order);
-            ProceduralSprites.MakeSliced(renderer, size);
-            renderer.transform.localPosition = position - new Vector2(0f, _turretHeight);
-            _tinted.Add((renderer, color));
+            Color dark = Color.Lerp(color, Color.black, 0.35f);
+            float half = TrackSpan / 2f;
+
+            Part("Tracks", PrimitiveType.Cube, Rubber, new Vector3(0f, 0.3f, MidZ), new Vector3(TrackSpan, 0.6f, Depth));
+            Part("TrackEndL", PrimitiveType.Cylinder, Rubber, new Vector3(-half, 0.3f, MidZ), new Vector3(0.6f, Depth / 2f, 0.6f), AlongZ);
+            Part("TrackEndR", PrimitiveType.Cylinder, Rubber, new Vector3(half, 0.3f, MidZ), new Vector3(0.6f, Depth / 2f, 0.6f), AlongZ);
+
+            // Sprockets (teeth that grip the track) at the ends and road wheels between; all roll as it drives.
+            for (int end = -1; end <= 1; end += 2)
+            {
+                Transform sprocket = Wheel(end * half, 0.3f);
+                Part("Sprocket", PrimitiveType.Cylinder, Metal, new Vector3(0f, 0f, FrontZ - 0.03f), new Vector3(0.46f, 0.04f, 0.46f), AlongZ, sprocket);
+                Part("Hub", PrimitiveType.Cylinder, Steel, new Vector3(0f, 0f, FrontZ - 0.07f), new Vector3(0.16f, 0.02f, 0.16f), AlongZ, sprocket);
+                for (int t = 0; t < 8; t++)
+                {
+                    float a = t * Mathf.PI / 4f;
+                    Part("Tooth", PrimitiveType.Cube, Metal, new Vector3(Mathf.Cos(a) * 0.27f, Mathf.Sin(a) * 0.27f, FrontZ - 0.03f),
+                        new Vector3(0.09f, 0.09f, 0.06f), Quaternion.Euler(0f, 0f, a * Mathf.Rad2Deg), sprocket);
+                }
+            }
+
+            for (int i = 0; i < 5; i++)
+            {
+                Transform wheel = Wheel(-1.12f + i * 0.56f, 0.28f);
+                Part("Rim", PrimitiveType.Cylinder, Metal, new Vector3(0f, 0f, FrontZ - 0.03f), new Vector3(0.48f, 0.04f, 0.48f), AlongZ, wheel);
+                Part("Tyre", PrimitiveType.Cylinder, Rubber, new Vector3(0f, 0f, FrontZ - 0.02f), new Vector3(0.54f, 0.03f, 0.54f), AlongZ, wheel);
+                // A spoke makes rotation visible (a plain disc looks the same at every angle).
+                Part("Spoke", PrimitiveType.Cube, Steel, new Vector3(0f, 0f, FrontZ - 0.075f), new Vector3(0.36f, 0.07f, 0.02f), Quaternion.identity, wheel);
+                Part("Hub", PrimitiveType.Cylinder, Steel, new Vector3(0f, 0f, FrontZ - 0.07f), new Vector3(0.15f, 0.02f, 0.15f), AlongZ, wheel);
+            }
+
+            // Armour skirt hanging over the top of the wheels, with a row of bolts: a heavier, meaner look. Its
+            // front stays just behind the battlefield plane (z > 0) so blasts drawn on the plane show in front.
+            Part("Skirt", PrimitiveType.Cube, dark, new Vector3(0f, 0.56f, FrontZ - 0.06f), new Vector3(TrackSpan + 0.2f, 0.22f, 0.06f));
+            for (int i = 0; i < 7; i++)
+                Part("Bolt", PrimitiveType.Cylinder, Steel, new Vector3(-1.5f + i * 0.5f, 0.56f, FrontZ - 0.08f), new Vector3(0.06f, 0.015f, 0.06f), AlongZ);
+
+            // Hull: a low box with plates sloping up to a narrower deck at both ends (sloped armour deflects shots).
+            Part("Hull", PrimitiveType.Cube, color, new Vector3(0f, 0.8f, MidZ), new Vector3(TrackSpan + 0.1f, 0.36f, Depth - 0.25f));
+            for (int end = -1; end <= 1; end += 2)
+            {
+                Part("Glacis", PrimitiveType.Cube, color, new Vector3(end * 1.52f, 1.0f, MidZ), new Vector3(0.6f, 0.1f, Depth - 0.3f),
+                    Quaternion.Euler(0f, 0f, -end * 24f));
+                // Lamps on both ends; which one is the headlight depends on where the turret faces (see Lamps).
+                Part("Lamp", PrimitiveType.Cube, new Color(0.95f, 0.92f, 0.8f), new Vector3(end * 1.72f, 0.86f, FrontZ + 0.02f), new Vector3(0.1f, 0.12f, 0.1f));
+            }
+
+            Part("Deck", PrimitiveType.Cube, Color.Lerp(color, Color.black, 0.15f), new Vector3(0f, 1.03f, MidZ), new Vector3(2.5f, 0.1f, Depth - 0.45f));
+            Part("PanelLine", PrimitiveType.Cube, dark, new Vector3(0f, 0.8f, FrontZ + 0.11f), new Vector3(TrackSpan - 0.3f, 0.03f, 0.02f));
+
+            // Twin exhausts at the rear deck corner.
+            for (int i = 0; i < 2; i++)
+                Part("Exhaust", PrimitiveType.Cylinder, Metal, new Vector3(-1.3f, 1.1f, MidZ - 0.35f + i * 0.7f), new Vector3(0.13f, 0.08f, 0.13f));
+
+            for (int end = 0; end < 2; end++)
+            {
+                _lampGlow[end] = SpriteFactory.CreateRenderer("LampGlow", _body, ProceduralSprites.SoftDot, Color.clear, 22);
+                _lampGlow[end].transform.localPosition = new Vector3((end == 0 ? -1f : 1f) * 1.78f, 0.86f - _turretHeight, -0.05f);
+                // A pool of light on the ground ahead, flat on the battlefield plane.
+                _lampPool[end] = SpriteFactory.CreateRenderer("LampPool", _body, ProceduralSprites.SoftDot, Color.clear, 11);
+                _lampPool[end].transform.localPosition = new Vector3((end == 0 ? -1f : 1f) * 3.2f, 0.2f - _turretHeight, -0.02f);
+                _lampPool[end].transform.localScale = new Vector3(4.5f, 1.3f, 1f);
+            }
         }
 
-        private Transform Ball(string name, Color color, int order, Vector2 position, float diameter)
+        /// <summary>
+        /// An angular turret on a pivot that swings round to face the side being aimed at. The gun's mantlet is
+        /// centred on the simulation's turret point, so the barrel visibly turns about it.
+        /// </summary>
+        private void BuildTurret(Color color)
         {
-            SpriteRenderer renderer = SpriteFactory.CreateRenderer(name, _body, ProceduralSprites.ShadedBall, color, order);
-            renderer.transform.localPosition = position - new Vector2(0f, _turretHeight);
-            renderer.transform.localScale = new Vector3(diameter, diameter, 1f);
+            Color dark = Color.Lerp(color, Color.black, 0.35f);
+            _turret = new GameObject("Turret").transform;
+            _turret.SetParent(_body, false);
+            _turret.localPosition = new Vector3(0f, 0f, MidZ);
+
+            Part("Turret", PrimitiveType.Cube, color, new Vector3(-0.15f, 0.23f, 0f), new Vector3(1.5f, 0.46f, 1.5f), null, _turret);
+            // Sloped cheek at the front and a bustle at the back give it a wedge shape rather than a box.
+            Part("Cheek", PrimitiveType.Cube, color, new Vector3(0.62f, 0.2f, 0f), new Vector3(0.5f, 0.36f, 1.36f), Quaternion.Euler(0f, 0f, 32f), _turret);
+            Part("Bustle", PrimitiveType.Cube, dark, new Vector3(-1.02f, 0.26f, 0f), new Vector3(0.36f, 0.34f, 1.3f), null, _turret);
+            Part("Roof", PrimitiveType.Cube, Color.Lerp(color, Color.black, 0.15f), new Vector3(-0.2f, 0.48f, 0f), new Vector3(1.2f, 0.05f, 1.25f), null, _turret);
+            Part("Mantlet", PrimitiveType.Cylinder, dark, Vector3.zero, new Vector3(0.6f, 0.5f, 0.6f), AlongZ, _turret);
+
+            // Commander's cupola with its hatch, towards the back.
+            Part("Cupola", PrimitiveType.Cylinder, dark, new Vector3(-0.5f, 0.56f, 0.25f), new Vector3(0.42f, 0.08f, 0.42f), null, _turret);
+            Part("Hatch", PrimitiveType.Cylinder, Metal, new Vector3(-0.5f, 0.66f, 0.25f), new Vector3(0.34f, 0.025f, 0.34f), null, _turret);
+
+            // Smoke launchers: little tubes on each cheek, angled forward.
+            for (int side = -1; side <= 1; side += 2)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    Part("Launcher", PrimitiveType.Cylinder, Metal, new Vector3(0.35f + i * 0.08f, 0.4f, side * 0.62f),
+                        new Vector3(0.07f, 0.09f, 0.07f), Quaternion.Euler(0f, 0f, -55f), _turret);
+                }
+            }
+
+            // A whip antenna that sways on a spring, with a pennant in the player's colour at the tip.
+            _antenna = new GameObject("Antenna").transform;
+            _antenna.SetParent(_turret, false);
+            _antenna.localPosition = new Vector3(-0.95f, 0.45f, -0.5f);
+            Part("Whip", PrimitiveType.Cylinder, Rubber, new Vector3(0f, 0.75f, 0f), new Vector3(0.035f, 0.75f, 0.035f), null, _antenna);
+            Part("Pennant", PrimitiveType.Cube, Color.Lerp(color, Color.white, 0.2f), new Vector3(-0.15f, 1.38f, 0f), new Vector3(0.28f, 0.16f, 0.015f), null, _antenna);
+        }
+
+        /// <summary>A heavy gun: a sleeved barrel with a fume extractor bulge and a slotted muzzle brake.</summary>
+        private void BuildGun(Color color, float barrelLength)
+        {
+            Color dark = Color.Lerp(color, Color.black, 0.5f);
+            // The barrel and its parts sit on their own transform so they can slide back on recoil. The pivot stays
+            // on the battlefield plane (the guide and flash hang off it); the gun itself runs through the turret.
+            _barrel = new GameObject("Gun").transform;
+            _barrel.SetParent(_barrelPivot, false);
+            Quaternion alongX = Quaternion.Euler(0f, 0f, -90f); // a cylinder's length is its y axis
+            Part("Barrel", PrimitiveType.Cylinder, dark, new Vector3(barrelLength / 2f, 0f, MidZ), new Vector3(0.22f, barrelLength / 2f, 0.22f), alongX, _barrel);
+            Part("Sleeve", PrimitiveType.Cylinder, dark, new Vector3(0.75f, 0f, MidZ), new Vector3(0.3f, 0.4f, 0.3f), alongX, _barrel);
+            Part("Extractor", PrimitiveType.Cylinder, dark, new Vector3(barrelLength * 0.62f, 0f, MidZ), new Vector3(0.34f, 0.16f, 0.34f), alongX, _barrel);
+            Part("Brake", PrimitiveType.Cube, Metal, new Vector3(barrelLength - 0.15f, 0f, MidZ), new Vector3(0.3f, 0.32f, 0.32f), null, _barrel);
+            for (int i = 0; i < 2; i++)
+                Part("Baffle", PrimitiveType.Cube, Rubber, new Vector3(barrelLength - 0.22f + i * 0.14f, 0f, MidZ), new Vector3(0.04f, 0.34f, 0.34f), null, _barrel);
+        }
+
+        private Transform Wheel(float x, float y)
+        {
+            // The pivot turns about z as the tank rolls; the parts on it face the camera.
+            Transform wheel = new GameObject("Wheel").transform;
+            wheel.SetParent(_body, false);
+            wheel.localPosition = new Vector3(x, y - _turretHeight, 0f);
+            _wheels.Add(wheel);
+            return wheel;
+        }
+
+        /// <summary>0 day .. 1 night: lamps glow, with a headlight on the side the turret faces and a tail light behind.</summary>
+        public float Lamps { get; set; }
+
+        private void UpdateDetails(TankState tank, float moved, float deltaTime)
+        {
+            // The turret swings round (a real 3D traverse) to face the side being aimed at.
+            float facing = _shownAngle > 90f ? 180f : 0f;
+            _turretYaw = Mathf.Lerp(_turretYaw, facing, 1f - Mathf.Exp(-TurretTurnRate * deltaTime));
+            _turret.localRotation = Quaternion.Euler(0f, _turretYaw, 0f);
+
+            // The antenna is a damped spring: starts, stops and shots set it whipping back and forth.
+            _antennaSpeed -= moved * 120f; // driving leans it back; stopping lets it whip forward
+            _antennaSpeed += (-AntennaStiffness * _antennaAngle - AntennaDamping * _antennaSpeed) * deltaTime;
+            _antennaAngle = Mathf.Clamp(_antennaAngle + _antennaSpeed * deltaTime, -35f, 35f);
+            _antenna.localRotation = Quaternion.Euler(0f, 0f, 8f + _antennaAngle);
+
+            bool lit = tank.IsAlive && Lamps > 0.05f;
+            int front = _turretYaw > 90f ? 0 : 1; // index 1 is the right-hand end
+            for (int end = 0; end < 2; end++)
+            {
+                bool head = end == front;
+                _lampGlow[end].gameObject.SetActive(lit);
+                _lampPool[end].gameObject.SetActive(lit && head);
+                if (!lit) continue;
+                Color c = head ? LampColor : TailColor;
+                _lampGlow[end].color = new Color(c.r, c.g, c.b, Lamps * (head ? 0.85f : 0.6f));
+                float size = head ? 1.2f : 0.55f;
+                _lampGlow[end].transform.localScale = new Vector3(size, size, 1f);
+                _lampPool[end].color = new Color(LampColor.r, LampColor.g, LampColor.b, Lamps * 0.18f);
+            }
+        }
+
+        private static readonly Quaternion AlongZ = Quaternion.Euler(90f, 0f, 0f); // a cylinder's length is its y axis
+
+        /// <summary>
+        /// A lit part. Positions are in tank space (y = 0 at the base) unless a parent is given; by default parts
+        /// hang off the tilting body.
+        /// </summary>
+        private void Part(string name, PrimitiveType shape, Color color, Vector3 position, Vector3 size,
+            Quaternion? rotation = null, Transform parent = null)
+        {
+            MeshRenderer renderer = MeshFactory.CreatePart(name, parent != null ? parent : _body, shape, color);
+            Transform transform = renderer.transform;
+            transform.localPosition = parent != null ? position : position - new Vector3(0f, _turretHeight, 0f);
+            transform.localRotation = rotation ?? Quaternion.identity;
+            transform.localScale = size;
             _tinted.Add((renderer, color));
-            return renderer.transform;
         }
     }
 }

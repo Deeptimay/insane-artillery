@@ -34,6 +34,15 @@ namespace Game.Platform
         bool BackPressed { get; }
         bool PausePressed { get; }
 
+        /// <summary>
+        /// Delete a typed character: Backspace, or the left face button on a controller. Backspace also counts as
+        /// Back elsewhere, so text screens check this first and treat Back as "leave" only when it's not set.
+        /// </summary>
+        bool DeletePressed { get; }
+
+        /// <summary>Paste shortcut (Ctrl+V, or Cmd+V on a Mac) pressed this frame, for pasting a join code.</summary>
+        bool PastePressed { get; }
+
         /// <summary>The kind of device used most recently, for button prompts.</summary>
         ControllerFamily ActiveFamily { get; }
 

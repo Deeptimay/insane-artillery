@@ -19,7 +19,7 @@ namespace Game.Presentation.App
         private readonly ProjectileView _projectiles;
         private readonly SkyView _sky;
         private readonly CrateView _crates;
-        private readonly AmbientView _ambient;
+        private readonly Atmosphere _atmosphere;
         private readonly Camera _camera;
         private readonly Color[] _tankColors;
         private readonly Func<int, Color> _colorOf;
@@ -34,14 +34,17 @@ namespace Game.Presentation.App
         private TerrainMap _map;
 
         /// <param name="tankColors">One colour per tank (players' colours, grey for dummies).</param>
-        public MatchView(MatchSimulation sim, RectTransform uiParent, Camera camera, Color[] tankColors)
+        /// <param name="sfx">For weather and wildlife sounds; null for a silent view (the menu's demo battle).</param>
+        public MatchView(MatchSimulation sim, RectTransform uiParent, Camera camera, Color[] tankColors, Audio.SfxPlayer sfx = null,
+            Audio.MusicPlayer music = null)
         {
             _root = new GameObject("Match");
             _tankColors = tankColors;
             _camera = camera;
             _colorOf = SeatColor;
             WorldSize = new Vector2(FixConvert.ToFloat(sim.Terrain.Width), FixConvert.ToFloat(sim.Terrain.MaxHeight));
-            _sky = SkyView.Create(_root.transform, WorldSize, TerrainLook.Palette(sim.TerrainStyle));
+            WeatherKind weather = Atmosphere.ChooseWeather(sim.Settings.Seed, sim.TerrainStyle);
+            _sky = SkyView.Create(_root.transform, WorldSize, TerrainLook.Palette(sim.TerrainStyle), TerrainLook.Surface(sim.TerrainStyle), weather);
             _terrain = new TerrainView(_root.transform, sim.Terrain, TerrainLook.Palette(sim.TerrainStyle),
                 TerrainLook.Surface(sim.TerrainStyle));
 
@@ -68,7 +71,9 @@ namespace Game.Presentation.App
             Effects = new EffectsView(_root.transform, uiParent, camera);
             TerrainPalette palette = TerrainLook.Palette(sim.TerrainStyle);
             Effects.DirtColor = Color.Lerp(palette.EarthTop, palette.Surface, 0.25f);
-            _ambient = new AmbientView(_root.transform, TerrainLook.Ambient(sim.TerrainStyle), Effects.DirtColor);
+            Effects.GroundAt = _groundAt;
+            _atmosphere = new Atmosphere(_root.transform, _sky, _terrain, weather, Atmosphere.ChooseStartTime(sim.Settings.Seed),
+                sim.TerrainStyle, WorldSize, _groundAt, Effects.DirtColor, sim.Tanks.Count, sfx, music);
             _maxWind = MatchSimulation.MaxWind;
         }
 
@@ -81,22 +86,26 @@ namespace Game.Presentation.App
             _terrain.SyncPaint(sim, _colorOf);
             _terrain.Sync(sim.Terrain);
             for (int i = 0; i < _tanks.Length; i++)
+            {
+                _tanks[i].Lamps = _atmosphere.State.Night;
                 _tanks[i].Sync(sim.Tanks[i], aims[i].AngleDegrees, aims[i].PowerPercent, marked[i], deltaTime, Time.unscaledTime, _groundAt);
+            }
 
             _projectiles.Sync(sim.Projectiles, deltaTime);
             ShowEchoes(sim);
             _crates.Sync(sim.Crates, deltaTime);
             EmitTrails(sim, deltaTime);
             Effects.Wind = FixConvert.ToFloat(sim.Wind);
+            _atmosphere.OnTurn(sim.TurnNumber);
             Effects.Update(deltaTime);
         }
 
-        /// <summary>After the camera has moved this frame: parallax and drifting clouds.</summary>
-        public void UpdateBackdrop(Vector2 cameraCentre, float wind, float deltaTime)
+        /// <summary>After the camera has moved this frame: drifting clouds, wind streaks and ambient particles.</summary>
+        public void UpdateBackdrop(float wind, float deltaTime)
         {
-            _sky.Update(cameraCentre, wind, deltaTime);
+            _sky.Update(wind, deltaTime);
             Effects.UpdateWindStreaks(_maxWind, deltaTime);
-            if (_camera != null) _ambient.Update(_camera, _maxWind > 0f ? wind / _maxWind : 0f, deltaTime);
+            _atmosphere.Update(_camera, _maxWind > 0f ? wind / _maxWind : 0f, wind, deltaTime);
         }
 
         /// <summary>Shows (or hides) where a tank's previous shot landed. It pulses gently so it catches the eye.</summary>
@@ -190,6 +199,7 @@ namespace Game.Presentation.App
                     Color hot = style.OwnerColoured ? Color.Lerp(SeatColor(e.PlayerIndex), Color.white, 0.5f) : style.Hot;
                     Color cool = style.OwnerColoured ? SeatColor(e.PlayerIndex) : style.Cool;
                     Effects.Explosion(at, radius, hot, cool);
+                    _atmosphere.Startle(at, radius);
                     if (e.Amount == WeaponCatalog.DrillId) Effects.Geyser(at, 2.2f);
                     if (e.Amount == WeaponCatalog.EchoId) Effects.EchoRipple(at, style.Glow);
                     break;
@@ -250,7 +260,9 @@ namespace Game.Presentation.App
         /// <summary>Recoil, muzzle flash and smoke on the tank that just fired.</summary>
         public void TankFired(int seat)
         {
-            if (seat >= 0 && seat < _tanks.Length) _tanks[seat].Fire();
+            if (seat < 0 || seat >= _tanks.Length) return;
+            _tanks[seat].Fire();
+            Effects.MuzzleFlash(_tanks[seat].Muzzle);
         }
 
         /// <summary>Ground height at a world x, interpolated between columns so driving looks smooth.</summary>
@@ -267,6 +279,7 @@ namespace Game.Presentation.App
         public void Dispose()
         {
             foreach (TankView tank in _tanks) tank.Dispose();
+            _atmosphere.Dispose();
             Effects.Clear();
             _crates.Clear();
             _terrain.Dispose();

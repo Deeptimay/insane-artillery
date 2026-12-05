@@ -8,6 +8,7 @@ using Game.Presentation.CameraControl;
 using Game.Presentation.Common;
 using Game.Presentation.UI;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace Game.Presentation.App
 {
@@ -27,7 +28,10 @@ namespace Game.Presentation.App
         private InputSystemPlayerInputs _inputs;
         private NetcodeOnlineService _online;
         private IScreen _screen;
-        private IScreen _nextScreen;
+        private Func<IScreen> _nextScreen;
+        private CanvasGroup _curtain;
+        private BreakReminder _breaks;
+        private const float CurtainSeconds = 0.45f;
 
         /// <summary>Reads every device; for menus and anything any player may press.</summary>
         public IInputSource Controls => _inputs.Shared;
@@ -44,19 +48,24 @@ namespace Game.Presentation.App
         public RectTransform UiRoot { get; private set; }
         public CameraRig CameraRig { get; private set; }
         public SfxPlayer Sfx { get; private set; }
+        public MusicPlayer Music { get; private set; }
 
         public static ulong NewSeed() => (ulong)DateTime.UtcNow.Ticks ^ (ulong)Environment.TickCount;
 
-        public void ShowMenu() => Show(new MenuScreen(this));
+        public void ShowMenu() => Show(() => new MenuScreen(this));
 
         /// <summary>Shorthand for the button name of an action on the device the player is holding.</summary>
         public string Prompt(PromptAction action) => ButtonPrompts.For(_inputs.Shared.ActiveFamily, action);
-        public void ShowJoinCode() => Show(new JoinCodeScreen(this));
-        public void ShowLobby(bool host, string joinCode) => Show(new LobbyScreen(this, host, joinCode));
+        /// <summary>Online, step 1: the player's name. Then the host's lobby, or the join code screen.</summary>
+        public void ShowNameEntry(bool host) => Show(() => new NameScreen(this, host));
+
+        /// <param name="code">Prefilled code (the last one tried, after a failed join), or empty.</param>
+        public void ShowJoinCode(string code) => Show(() => new JoinCodeScreen(this, code));
+        public void ShowLobby(bool host, string joinCode) => Show(() => new LobbyScreen(this, host, joinCode));
 
         public void StartLocalMatch(MatchSettings settings, SeatKind[] seats, CpuDifficulty difficulty, bool shareControllers) =>
-            Show(new MatchController(this, settings, seats, ControllerAssignment.Assign(seats, _inputs, shareControllers),
-                difficulty, shareControllers: shareControllers));
+            Show(() => new MatchController(this, settings, seats, ControllerAssignment.Assign(seats, _inputs, shareControllers),
+                difficulty, shareControllers: shareControllers), match: true);
 
         public void StartOnlineMatch(OnlineMatchStart start)
         {
@@ -65,8 +74,8 @@ namespace Game.Presentation.App
                 seats[i] = i == start.LocalSeat ? SeatKind.LocalHuman : start.IsCpuSeat(i) ? SeatKind.Cpu : SeatKind.Remote;
 
             // Online there is one person per machine, so whatever they hold plays their seat.
-            Show(new MatchController(this, start.ToMatchSettings(), seats, ControllerAssignment.Assign(seats, _inputs),
-                start.CpuDifficulty, _online, start.LocalSeat));
+            Show(() => new MatchController(this, start.ToMatchSettings(), seats, ControllerAssignment.Assign(seats, _inputs),
+                start.CpuDifficulty, _online, start.LocalSeat, playerNames: start.Names), match: true);
         }
 
         public void Quit()
@@ -105,15 +114,28 @@ namespace Game.Presentation.App
             Save = new FileSaveService();
             Achievements = new LocalAchievementService(Save);
             Store = new DesktopStoreService();
-            _inputs.SharedFeedback.RumbleEnabled = MenuPreferences.Load(Save).vibration;
+            MenuPreferences prefs = MenuPreferences.Load(Save);
+            _inputs.SharedFeedback.RumbleEnabled = prefs.vibration;
+            Feel.Lively = prefs.lively;
             _online = new NetcodeOnlineService();
 
             CameraRig = CameraRig.Create();
             PostEffects.Apply(CameraRig.Camera, transform);
+            SceneLighting.Create(transform);
             Sfx = new SfxPlayer(CameraRig.Camera.gameObject);
+            Music = MusicPlayer.Create(CameraRig.Camera.gameObject);
             UiRoot = (RectTransform)UiFactory.CreateCanvas(transform).transform;
             // Darker corners on every screen draw the eye to the middle and add a sense of depth.
             UiFactory.CreateVignette(UiRoot);
+
+            // A dark curtain over everything that fades between screens, so nothing ever cuts abruptly. It starts
+            // closed: the game opens by fading up from black.
+            Image curtain = UiFactory.CreatePanel(UiRoot, "Curtain", new Color(0.01f, 0.012f, 0.02f, 1f), Vector2.zero, Vector2.one);
+            curtain.raycastTarget = false;
+            _curtain = curtain.gameObject.AddComponent<CanvasGroup>();
+            _curtain.alpha = 1f;
+            _curtain.blocksRaycasts = false;
+            _breaks = new BreakReminder(UiRoot);
 
             ShowMenu();
         }
@@ -123,31 +145,52 @@ namespace Game.Presentation.App
             float deltaTime = Time.unscaledDeltaTime;
             _inputs.Tick(deltaTime);
 
-            // Screen changes requested during an update take effect between frames, so a screen is never
-            // disposed while its own Update is still running.
+            // Screen changes fade the curtain closed, swap behind it, and fade it open again. They happen between
+            // frames, so a screen is never disposed while its own Update is still running.
+            float curtainStep = deltaTime / CurtainSeconds;
             if (_nextScreen != null)
             {
-                _screen?.Dispose();
-                _screen = _nextScreen;
-                _nextScreen = null;
+                _curtain.alpha = _screen == null ? 1f : Mathf.MoveTowards(_curtain.alpha, 1f, curtainStep);
+                if (_curtain.alpha >= 1f)
+                {
+                    _screen?.Dispose();
+                    _screen = null;
+                    Func<IScreen> build = _nextScreen;
+                    _nextScreen = null;
+                    _screen = build();
+                    _curtain.transform.SetAsLastSibling(); // above anything the new screen just created
+                    _breaks.BringToFront();
+                }
+            }
+            else
+            {
+                _curtain.alpha = Mathf.MoveTowards(_curtain.alpha, 0f, curtainStep);
             }
 
-            _screen?.Update(deltaTime);
+            // While the curtain closes the old screen holds still: it has asked to leave, so it shouldn't act again.
+            if (_nextScreen == null) _screen?.Update(deltaTime);
             CameraRig.Update(deltaTime);
+            Sfx.Update(); // after the camera, so sounds are placed from where it is this frame
+            _breaks.Update(deltaTime);
         }
 
         private void OnDestroy()
         {
             _screen?.Dispose();
-            _nextScreen?.Dispose();
             _online?.Dispose();
             _inputs?.Dispose();
         }
 
-        private void Show(IScreen screen)
+        /// <summary>
+        /// Moves to another screen: the curtain fades closed, then <paramref name="build"/> makes the new screen
+        /// behind it (so building, even a whole match, is never seen) and the curtain fades open.
+        /// </summary>
+        private void Show(Func<IScreen> build, bool match = false)
         {
-            _nextScreen?.Dispose();
-            _nextScreen = screen;
+            _nextScreen = build;
+            // The calm score plays everywhere: fuller on the menus, softer under a match's nature sounds.
+            if (match) Music.PlayMatch();
+            else Music.PlayMenu();
         }
     }
 }

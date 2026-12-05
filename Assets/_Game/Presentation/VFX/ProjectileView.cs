@@ -10,13 +10,17 @@ namespace Game.Presentation.VFX
     /// Draws every shell in flight in its weapon's style (colour, glow, shape, spin, pulse, ribbon trail). Views are
     /// matched to shells by id, so when one fragment explodes the others keep their own trails. Objects are pooled.
     /// </summary>
+    /// <remarks>
+    /// The shell itself is a lit 3D body (it catches the sun and casts a shadow); its glow, hot core and trail are
+    /// sprites. The core sits just in front of the body so it isn't hidden inside it.
+    /// </remarks>
     public sealed class ProjectileView
     {
         private sealed class ShellView
         {
             public Transform Root;
             public Transform Body;
-            public SpriteRenderer BodyRenderer;
+            public MeshRenderer BodyRenderer;
             public SpriteRenderer Glow;
             public SpriteRenderer Core;
             public TrailRenderer Trail;
@@ -99,12 +103,13 @@ namespace Game.Presentation.VFX
 
             // Fragments (Seedpod pieces, Popcorn kernels) are smaller than the shell they came from.
             float size = style.Size * (state.IsFragment ? 0.65f : 1f);
-            view.BodyRenderer.color = shell;
-            view.Body.localScale = new Vector3(size * style.Stretch.x, size * style.Stretch.y, 1f);
+            MeshFactory.SetColor(view.BodyRenderer, shell);
+            view.Body.localScale = BodyScale(style, size, 1f);
             view.Glow.color = glow;
             view.Glow.transform.localScale = Vector3.one * size * 3.2f;
             view.Core.color = Color.Lerp(glow, Color.white, 0.6f);
             view.Core.transform.localScale = Vector3.one * size * 0.45f;
+            view.Core.transform.localPosition = new Vector3(0f, 0f, -size * 0.6f);
             view.Trail.startColor = trail;
             view.Trail.endColor = new Color(trail.r, trail.g, trail.b, 0f);
             view.Trail.widthMultiplier = 0.35f * size / 0.8f;
@@ -118,18 +123,19 @@ namespace Game.Presentation.VFX
         private void ShowIndicator(ShellView view, Vector2 position)
         {
             if (_camera == null) return;
-            float size = _camera.orthographicSize;
-            Vector3 centre = _camera.transform.position;
-            float visibleTop = centre.y + size - _coveredTop * size * 2f;
-            bool above = position.y > visibleTop;
+            // Worked out in viewport space (0..1 across the screen) because the tilted perspective view shows a
+            // little less above its centre than below it.
+            float visibleTop = 1f - _coveredTop;
+            Vector3 viewport = _camera.WorldToViewportPoint(position);
+            bool above = viewport.z > 0f && viewport.y > visibleTop;
             view.Indicator.gameObject.SetActive(above);
             if (!above) return;
 
-            float halfWidth = size * _camera.aspect;
-            float x = Mathf.Clamp(position.x, centre.x - halfWidth + 1f, centre.x + halfWidth - 1f);
-            float scale = size * 0.05f * Mathf.Lerp(1f, 0.55f, Mathf.Clamp01((position.y - visibleTop) / 40f));
+            float size = CameraControl.CameraRig.HalfHeightAt(_camera);
+            Vector2 edge = CameraControl.CameraRig.PointAt(_camera, new Vector2(Mathf.Clamp(viewport.x, 0.02f, 0.98f), visibleTop));
+            float scale = size * 0.05f * Mathf.Lerp(1f, 0.55f, Mathf.Clamp01((position.y - edge.y) / 40f));
             Transform arrow = view.Indicator.transform;
-            arrow.localPosition = new Vector3(x, visibleTop - scale * 0.8f, 0f);
+            arrow.localPosition = new Vector3(edge.x, edge.y - scale * 0.8f, 0f);
             arrow.localScale = new Vector3(scale, scale, 1f);
         }
 
@@ -144,14 +150,17 @@ namespace Game.Presentation.VFX
             float heading = velocity.sqrMagnitude > 0.01f ? Mathf.Atan2(velocity.y, velocity.x) * Mathf.Rad2Deg : 0f;
             view.Spin += style.Spin * deltaTime;
             bool round = style.Stretch == Vector2.one;
-            view.Body.localRotation = Quaternion.Euler(0f, 0f, round ? view.Spin : heading);
+            // In 3D a spinner can tumble end over end too, not just turn flat on the screen.
+            view.Body.localRotation = round
+                ? Quaternion.Euler(view.Spin * 0.6f, 0f, view.Spin)
+                : Quaternion.Euler(0f, 0f, heading) * Quaternion.Euler(view.Spin, 0f, 0f);
 
             // A drill bit's spin reads as its body flickering thinner and fatter.
             if (state.WeaponId == Game.Core.Weapons.WeaponCatalog.DrillId)
             {
                 float size = style.Size * (state.IsFragment ? 0.65f : 1f);
                 float twist = 0.75f + 0.25f * Mathf.Abs(Mathf.Sin(view.Age * 40f));
-                view.Body.localScale = new Vector3(size * style.Stretch.x, size * style.Stretch.y * twist, 1f);
+                view.Body.localScale = BodyScale(style, size, twist);
             }
 
             float pulse = style.Pulse ? 1f + 0.3f * Mathf.Sin(view.Age * 14f) : 1f;
@@ -165,13 +174,20 @@ namespace Game.Presentation.VFX
             view.Trail.emitting = !under;
         }
 
+        /// <summary>Length along the flight path, height, and depth (as thick as the thinner of the two).</summary>
+        private static Vector3 BodyScale(WeaponStyle style, float size, float squeeze)
+        {
+            float height = size * style.Stretch.y * squeeze;
+            return new Vector3(size * style.Stretch.x, height, Mathf.Min(size * style.Stretch.x, height));
+        }
+
         private ShellView CreateShell()
         {
             var root = new GameObject("Shell").transform;
             root.SetParent(_parent, false);
 
             SpriteRenderer glow = SpriteFactory.CreateRenderer("Glow", root, ProceduralSprites.SoftDot, Color.white, 19);
-            SpriteRenderer body = SpriteFactory.CreateRenderer("Body", root, ProceduralSprites.ShadedBall, Color.white, 20);
+            MeshRenderer body = MeshFactory.CreatePart("Body", root, PrimitiveType.Sphere, Color.white);
             // A hot bright centre makes the shell pop against both sky and ground.
             SpriteRenderer core = SpriteFactory.CreateRenderer("Core", root, ProceduralSprites.SoftDot, Color.white, 21);
 

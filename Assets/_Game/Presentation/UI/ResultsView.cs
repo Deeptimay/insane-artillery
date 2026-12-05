@@ -58,9 +58,11 @@ namespace Game.Presentation.UI
         private readonly CanvasGroup _footer;
         private readonly Color _color;
         private readonly Fireworks _fireworks;
+        private readonly Lanterns _lanterns;
         private float _age;
 
-        public ResultsView(RectTransform parent, ResultsData data, System.Action onFireworkBurst)
+        public ResultsView(RectTransform parent, ResultsData data, System.Action<Audio.FireworkSound, float> onFireworkSound,
+            System.Action<float> onChime)
         {
             _color = data.Color;
             RectTransform root = UiFactory.CreateRect(parent, "Results", Vector2.zero, Vector2.one);
@@ -71,7 +73,9 @@ namespace Game.Presentation.UI
 
             UiFactory.CreatePanel(root, "Dim", new Color(0f, 0f, 0.02f, 0.6f), Vector2.zero, Vector2.one);
             // Above the dim but behind the panel, so a burst never hides a score. A draw has no one to celebrate.
-            if (data.Celebrate) _fireworks = new Fireworks(root, data.Color, onFireworkBurst);
+            // Calm: lanterns for everyone who played, draw or not. Lively: fireworks for a winner.
+            if (!Common.Feel.Lively) _lanterns = new Lanterns(root, data.Color, onChime);
+            else if (data.Celebrate) _fireworks = new Fireworks(root, data.Color, onFireworkSound);
 
             // A soft glow in the winner's colour behind the panel's top, so the colour reads before any text does.
             _glow = UiFactory.CreatePanel(root, "Glow", WithAlpha(_color, 0.3f), new Vector2(0.25f, 0.62f), new Vector2(0.75f, 1.02f));
@@ -104,6 +108,7 @@ namespace Game.Presentation.UI
         {
             _age += deltaTime;
             _fireworks?.Update(deltaTime);
+            _lanterns?.Update(deltaTime);
 
             // Dim and panel: fade in while the panel grows slightly past full size and settles.
             float panelT = Mathf.Clamp01(_age / PanelIn);
@@ -285,7 +290,7 @@ namespace Game.Presentation.UI
             if (awards.Count == 0) return;
 
             Text label = UiFactory.CreateText(_panel, "AwardsLabel", 18, TextAnchor.MiddleCenter, new Vector2(0f, 0.3f), new Vector2(1f, 0.335f));
-            label.text = "AWARDS";
+            label.text = Common.Feel.Lively ? "AWARDS" : "WELL PLAYED";
             label.fontStyle = FontStyle.Bold;
             label.color = Muted;
 
@@ -308,6 +313,7 @@ namespace Game.Presentation.UI
                 title.text = award.Title;
                 title.fontStyle = FontStyle.Bold;
                 title.color = Gold;
+                FitLine(title, 11, 18);
                 Text who = UiFactory.CreateText(card, "Winner", 24, TextAnchor.MiddleCenter, new Vector2(0.04f, 0.34f), new Vector2(0.96f, 0.66f));
                 who.text = award.Winner;
                 who.color = Color.Lerp(award.Color, Color.white, 0.2f);

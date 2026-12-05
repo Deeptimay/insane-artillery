@@ -7,8 +7,9 @@ using UnityEngine.UI;
 namespace Game.Presentation.UI
 {
     /// <summary>
-    /// In-match HUD: a card per player (health at a glance), a wind gauge, the aiming panel (weapon, angle dial,
-    /// power and fuel bars), a banner for announcements, button hints and the pause/results overlay.
+    /// In-match HUD, kept slim so the battlefield has the screen: a row of small translucent player chips along
+    /// the top (name and a thin health line), a compact wind gauge, a slim aiming strip at the bottom (weapon,
+    /// angle, power, fuel) for whoever is aiming, a banner for announcements, button hints and the overlays.
     /// The controller decides what to show; this class only lays it out and animates it.
     /// </summary>
     /// <remarks>
@@ -20,9 +21,11 @@ namespace Game.Presentation.UI
         private const float AnnouncementSeconds = 2f;
 
         /// <summary>Screen height fractions the HUD covers (aim panel + hints, player cards + turn label).</summary>
-        public const float CoveredBottom = 0.18f;
-        public const float CoveredTop = 0.13f;
+        public const float CoveredBottom = 0.1f;
+        public const float CoveredTop = 0.065f;
         private static readonly Color PanelColor = new Color(0.05f, 0.07f, 0.11f, 0.82f);
+        // The always-on parts are see-through, so the battlefield still shows behind them.
+        private static readonly Color GlassColor = new Color(0.03f, 0.04f, 0.07f, 0.42f);
         private static readonly Color Gold = new Color(1f, 0.84f, 0.3f);
         private const int FuelCells = 10;
 
@@ -46,8 +49,8 @@ namespace Game.Presentation.UI
             public Image Rim;
             public CanvasGroup Group;
             public Text Title;
+            public RectTransform Dial;
             public Text Weapon;
-            public Text Ammo;
             public RectTransform Needle;
             public Text Angle;
             public RectTransform PowerFill;
@@ -58,10 +61,14 @@ namespace Game.Presentation.UI
         }
 
         private readonly RectTransform _root;
+        private readonly CanvasGroup _rootGroup;
+        private float _stepAside;
         private readonly RectTransform _cardsArea;
         private readonly List<CardView> _cards = new List<CardView>();
         private readonly RectTransform _aimArea;
         private readonly List<AimView> _aimPanels = new List<AimView>();
+        private CanvasGroup _aimGroup;
+        private float _aimShown;
         private const int WindChevronCount = 5;
         private readonly RectTransform _windLane;
         private readonly Image _windCalm;
@@ -97,13 +104,18 @@ namespace Game.Presentation.UI
         public MatchHud(RectTransform parent)
         {
             _root = UiFactory.CreateRect(parent, "MatchHud", Vector2.zero, Vector2.one);
+            _rootGroup = _root.gameObject.AddComponent<CanvasGroup>();
+            _rootGroup.blocksRaycasts = false;
+            Scenic = new ScenicPause(parent);
 
-            _cardsArea = UiFactory.CreateRect(_root, "Cards", new Vector2(0.01f, 0.905f), new Vector2(0.72f, 0.99f));
+            _cardsArea = UiFactory.CreateRect(_root, "Cards", new Vector2(0.008f, 0.946f), new Vector2(0.78f, 0.992f));
             UiFactory.MakeSubCanvas(_cardsArea);
 
             // Wind gauge: an arrow that points the way the wind blows and grows with its strength, with chevrons
             // streaming past it (faster in stronger wind), the speed, and a word for how strong it is.
-            RectTransform windPanel = UiFactory.CreateElevatedPanel(_root, "Wind", new Vector2(0.74f, 0.905f), new Vector2(0.99f, 0.99f), PanelColor);
+            Image windBack = UiFactory.CreatePanel(_root, "Wind", GlassColor, new Vector2(0.8f, 0.946f), new Vector2(0.992f, 0.992f));
+            UiFactory.MakeRounded(windBack, 0.6f);
+            RectTransform windPanel = windBack.rectTransform;
             Text windLabel = UiFactory.CreateText(windPanel, "Label", 20, TextAnchor.MiddleLeft, new Vector2(0.05f, 0.52f), new Vector2(0.3f, 0.95f));
             windLabel.text = "WIND";
             windLabel.color = new Color(1f, 1f, 1f, 0.7f);
@@ -146,33 +158,37 @@ namespace Game.Presentation.UI
             _windLane = lane;
             UiFactory.MakeSubCanvas(lane);
 
-            _turn = UiFactory.CreateText(_root, "Turn", 24, TextAnchor.MiddleRight, new Vector2(0.6f, 0.87f), new Vector2(0.985f, 0.905f));
-            _turn.color = new Color(1f, 1f, 1f, 0.85f);
+            _turn = UiFactory.CreateText(_root, "Turn", 18, TextAnchor.MiddleRight, new Vector2(0.6f, 0.915f), new Vector2(0.99f, 0.944f));
+            _turn.color = new Color(1f, 1f, 1f, 0.65f);
+            AddShadow(_turn);
 
-            _aimArea = UiFactory.CreateRect(_root, "AimPanels", new Vector2(0.14f, 0.05f), new Vector2(0.86f, 0.175f));
+            _aimArea = UiFactory.CreateRect(_root, "AimPanels", new Vector2(0.008f, 0.032f), new Vector2(0.992f, 0.094f));
             UiFactory.MakeSubCanvas(_aimArea);
+            _aimGroup = _aimArea.gameObject.AddComponent<CanvasGroup>();
+            _aimGroup.alpha = 0f;
 
             // Side feed for match news, just under the wind gauge and the practice/turn line.
-            _feed = new EventFeed(_root, 0.84f);
+            _feed = new EventFeed(_root, 0.905f);
 
             // Weapon tip: one line just above the aim panels, shown when a player picks a weapon.
-            _tip = UiFactory.CreateText(_root, "WeaponTip", 24, TextAnchor.MiddleCenter, new Vector2(0.14f, 0.178f), new Vector2(0.86f, 0.215f));
+            _tip = UiFactory.CreateText(_root, "WeaponTip", 22, TextAnchor.MiddleCenter, new Vector2(0.14f, 0.098f), new Vector2(0.86f, 0.13f));
             _tip.fontStyle = FontStyle.Bold;
             var tipOutline = _tip.gameObject.AddComponent<Outline>();
             tipOutline.effectColor = new Color(0f, 0f, 0f, 0.75f);
             tipOutline.effectDistance = new Vector2(2f, -2f);
             _tip.gameObject.SetActive(false);
 
-            _hints = UiFactory.CreateText(_root, "Hints", 22, TextAnchor.MiddleCenter, new Vector2(0.02f, 0f), new Vector2(0.98f, 0.045f));
-            _hints.color = new Color(1f, 1f, 1f, 0.8f);
+            _hints = UiFactory.CreateText(_root, "Hints", 17, TextAnchor.MiddleCenter, new Vector2(0.02f, 0f), new Vector2(0.98f, 0.03f));
+            _hints.color = new Color(1f, 1f, 1f, 0.6f);
+            AddShadow(_hints);
             // The full control list is long on controllers ("Square / right stick ..."): shrink to fit, never clip.
-            FitText(_hints, 14, 22);
+            FitText(_hints, 11, 17);
 
             // Announcement banner: a dark stripe across the screen with large text that pops in.
-            _bannerBack = UiFactory.CreatePanel(_root, "Banner", new Color(0f, 0f, 0f, 0.45f), new Vector2(0f, 0.67f), new Vector2(1f, 0.77f));
+            _bannerBack = UiFactory.CreatePanel(_root, "Banner", new Color(0f, 0f, 0f, 0.3f), new Vector2(0f, 0.69f), new Vector2(1f, 0.76f));
             _bannerBack.sprite = ProceduralSprites.BannerFade; // fades out towards the screen edges
             _banner = _bannerBack.rectTransform;
-            _announcement = UiFactory.CreateText(_banner, "Announcement", 60, TextAnchor.MiddleCenter, Vector2.zero, Vector2.one);
+            _announcement = UiFactory.CreateText(_banner, "Announcement", 44, TextAnchor.MiddleCenter, Vector2.zero, Vector2.one);
             _announcement.fontStyle = FontStyle.Bold;
             var outline = _announcement.gameObject.AddComponent<Outline>();
             outline.effectColor = new Color(0f, 0f, 0f, 0.7f);
@@ -188,6 +204,12 @@ namespace Game.Presentation.UI
             HideOverlay();
         }
 
+        /// <summary>The restful pause view, drawn beside the HUD (not inside it, so it stays when the HUD steps aside).</summary>
+        public ScenicPause Scenic { get; }
+
+        /// <summary>Fades the whole HUD away (true) so only the landscape shows, or back (false).</summary>
+        public void StepAside(bool aside) => _stepAside = aside ? 1f : 0f;
+
         public void SetCards(IReadOnlyList<PlayerCardData> cards)
         {
             while (_cards.Count < cards.Count) _cards.Add(CreateCard());
@@ -198,8 +220,8 @@ namespace Game.Presentation.UI
                 view.Root.gameObject.SetActive(used);
                 if (!used) continue;
 
-                // Cards share the bar evenly, up to a comfortable maximum width.
-                float width = Mathf.Min(1f / cards.Count, 0.2f);
+                // Chips share the bar evenly, up to a comfortable maximum width, left-aligned.
+                float width = Mathf.Min(1f / cards.Count, 0.17f);
                 view.Root.anchorMin = new Vector2(i * width, 0f);
                 view.Root.anchorMax = new Vector2((i + 1) * width, 1f);
                 FillCard(view, cards[i]);
@@ -268,37 +290,39 @@ namespace Game.Presentation.UI
         public void SetTurn(string value) => UiFactory.SetText(_turn, value);
         public void SetHints(string value) => UiFactory.SetText(_hints, value);
 
-        /// <summary>Zero panels hides the area (e.g. while a shell is flying).</summary>
+        /// <summary>
+        /// Zero panels hides the area (e.g. while a shell is flying). One (whoever's turn it is) sits centred; in
+        /// practice, where everyone aims at once, they line up side by side, narrower the more there are.
+        /// </summary>
         public void SetAimPanels(IReadOnlyList<AimPanelData> panels)
         {
+            // None: fade out what's there (rather than blinking off) and leave it as it was.
+            _aimShown = panels.Count > 0 ? 1f : 0f;
+            if (panels.Count == 0) return;
+
             while (_aimPanels.Count < panels.Count) _aimPanels.Add(CreateAimPanel());
-            float scale = panels.Count <= 1 ? 1f : panels.Count == 2 ? 0.9f : 0.75f;
-            // Up to 4 panels share the middle; more spread across the whole width so none get cramped.
-            bool wide = panels.Count > 4;
-            _aimArea.anchorMin = new Vector2(wide ? 0.01f : 0.14f, _aimArea.anchorMin.y);
-            _aimArea.anchorMax = new Vector2(wide ? 0.99f : 0.86f, _aimArea.anchorMax.y);
+            int count = panels.Count;
+            float width = count <= 1 ? 0.44f : count <= 4 ? 0.245f : 1f / count;
+            float left = 0.5f - width * count / 2f;
+            bool compact = count > 4;
             for (int i = 0; i < _aimPanels.Count; i++)
             {
                 AimView view = _aimPanels[i];
-                bool used = i < panels.Count;
+                bool used = i < count;
                 view.Root.gameObject.SetActive(used);
                 if (!used) continue;
 
-                // One panel sits centred at a fixed width; several share the area side by side.
-                if (panels.Count == 1)
-                {
-                    view.Root.anchorMin = new Vector2(0.2f, 0f);
-                    view.Root.anchorMax = new Vector2(0.8f, 1f);
-                }
-                else
-                {
-                    view.Root.anchorMin = new Vector2(i / (float)panels.Count, 0f);
-                    view.Root.anchorMax = new Vector2((i + 1) / (float)panels.Count, 1f);
-                }
-
-                view.Root.offsetMin = new Vector2(6f, 0f);
-                view.Root.offsetMax = new Vector2(-6f, 0f);
-                FillAim(view, panels[i], scale);
+                view.Root.anchorMin = new Vector2(left + i * width, 0f);
+                view.Root.anchorMax = new Vector2(left + (i + 1) * width, 1f);
+                view.Root.offsetMin = new Vector2(4f, 0f);
+                view.Root.offsetMax = new Vector2(-4f, 0f);
+                FillAim(view, panels[i], compact);
+                // The dial is a fixed size; on narrow strips it would crowd the text, so it shrinks, then goes.
+                float strip = _aimArea.rect.width * width;
+                float dial = Mathf.Min(52f, strip * 0.11f);
+                view.Dial.gameObject.SetActive(!compact && dial >= 30f);
+                view.Dial.sizeDelta = new Vector2(dial, dial);
+                view.Needle.sizeDelta = new Vector2(dial * 0.44f, 3f);
             }
         }
 
@@ -351,10 +375,11 @@ namespace Game.Presentation.UI
         }
 
         /// <summary>The end-of-match screen, on top of everything else; replaces any earlier one.</summary>
-        public void ShowResults(ResultsData data, System.Action onFireworkBurst = null)
+        public void ShowResults(ResultsData data, System.Action<Audio.FireworkSound, float> onFireworkSound = null,
+            System.Action<float> onChime = null)
         {
             HideResults();
-            _results = new ResultsView(_root, data, onFireworkBurst);
+            _results = new ResultsView(_root, data, onFireworkSound, onChime);
         }
 
         public void HideResults()
@@ -367,7 +392,10 @@ namespace Game.Presentation.UI
         {
             _results?.Update(deltaTime);
             _feed.Update(deltaTime);
+            Scenic.Update(deltaTime);
+            _rootGroup.alpha = Mathf.MoveTowards(_rootGroup.alpha, 1f - _stepAside, deltaTime / 0.6f);
             AnimateWind(deltaTime);
+            _aimGroup.alpha = Mathf.MoveTowards(_aimGroup.alpha, _aimShown, deltaTime * 5f);
 
             if (_tipTimer > 0f)
             {
@@ -388,14 +416,17 @@ namespace Game.Presentation.UI
             {
                 _announcementTimer -= deltaTime;
                 float age = AnnouncementSeconds - _announcementTimer;
-                // Pop in (overshoot, then settle), hold, then fade out.
-                float pop = age < 0.18f ? Mathf.Lerp(1.35f, 1f, age / 0.18f) : 1f;
-                float alpha = Mathf.Clamp01(_announcementTimer / 0.4f) * Mathf.Clamp01(age / 0.1f);
+                // Lively: pops in with an overshoot. Calm: drifts in, a slight settle and a slow fade.
+                float pop = Common.Feel.Lively
+                    ? age < 0.18f ? Mathf.Lerp(1.35f, 1f, age / 0.18f) : 1f
+                    : Mathf.Lerp(1.04f, 1f, Mathf.SmoothStep(0f, 1f, age / 0.5f));
+                float fadeIn = Common.Feel.Lively ? 0.1f : 0.35f;
+                float alpha = Mathf.Clamp01(_announcementTimer / 0.5f) * Mathf.Clamp01(age / fadeIn);
                 _announcement.rectTransform.localScale = new Vector3(pop, pop, 1f);
                 Color text = _announcement.color;
                 text.a = alpha;
                 _announcement.color = text;
-                _bannerBack.color = new Color(0f, 0f, 0f, 0.45f * alpha);
+                _bannerBack.color = new Color(0f, 0f, 0f, 0.3f * alpha);
                 if (_announcementTimer <= 0f) _banner.gameObject.SetActive(false);
             }
 
@@ -407,173 +438,185 @@ namespace Game.Presentation.UI
             }
         }
 
-        public void Dispose() => UnityEngine.Object.Destroy(_root.gameObject);
+        public void Dispose()
+        {
+            UnityEngine.Object.Destroy(_root.gameObject);
+            Scenic.Dispose(); // it sits beside the HUD root, not under it
+        }
 
+        /// <summary>
+        /// A player chip: a dot in their colour, the name, health as a number and a thin line under the name. A
+        /// line in their colour glows along the bottom while it's their turn.
+        /// </summary>
         private CardView CreateCard()
         {
-            // The rim marks whose turn it is, in the player's colour (see Highlight).
-            RectTransform root = UiFactory.CreateElevatedPanel(_cardsArea, "Card", Vector2.zero, Vector2.one, PanelColor, Gold,
-                out Image rim, 1f);
-            var view = new CardView { Root = root, Rim = rim, Group = root.gameObject.AddComponent<CanvasGroup>() };
-            root.offsetMin = new Vector2(6f, 0f);
-            root.offsetMax = new Vector2(-6f, 0f);
+            RectTransform root = UiFactory.CreateRect(_cardsArea, "Card", Vector2.zero, Vector2.one);
+            root.offsetMin = new Vector2(4f, 0f);
+            root.offsetMax = new Vector2(-4f, 0f);
+            Image back = UiFactory.CreatePanel(root, "Back", GlassColor, Vector2.zero, Vector2.one);
+            UiFactory.MakeRounded(back, 0.6f);
+            var view = new CardView { Root = root, Group = root.gameObject.AddComponent<CanvasGroup>() };
 
-            view.Stripe = UiFactory.CreatePanel(root, "Stripe", Color.white, new Vector2(0f, 0.12f), new Vector2(0f, 0.88f));
-            view.Stripe.rectTransform.offsetMin = new Vector2(8f, 0f);
-            view.Stripe.rectTransform.offsetMax = new Vector2(16f, 0f);
-            UiFactory.MakeRounded(view.Stripe, 0.3f);
+            view.Rim = UiFactory.CreatePanel(root, "TurnLine", Color.white, new Vector2(0.08f, 0f), new Vector2(0.92f, 0f));
+            view.Rim.rectTransform.offsetMax = new Vector2(0f, 3f);
+            UiFactory.MakeRounded(view.Rim, 0.2f);
 
-            view.Name = UiFactory.CreateText(root, "Name", 24, TextAnchor.MiddleLeft, new Vector2(0f, 0.48f), new Vector2(0.75f, 1f));
-            view.Name.rectTransform.offsetMin = new Vector2(24f, 0f);
+            view.Stripe = UiFactory.CreatePanel(root, "Dot", Color.white, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f));
+            view.Stripe.sprite = SpriteFactory.Circle;
+            view.Stripe.rectTransform.sizeDelta = new Vector2(12f, 12f);
+            view.Stripe.rectTransform.anchoredPosition = new Vector2(15f, 3f);
+
+            view.Name = UiFactory.CreateText(root, "Name", 19, TextAnchor.MiddleLeft, new Vector2(0f, 0.3f), new Vector2(0.7f, 1f));
+            view.Name.rectTransform.offsetMin = new Vector2(27f, 0f);
             view.Name.fontStyle = FontStyle.Bold;
-            view.Tag = UiFactory.CreateText(root, "Tag", 18, TextAnchor.MiddleRight, new Vector2(0.6f, 0.48f), new Vector2(1f, 1f));
-            view.Tag.rectTransform.offsetMax = new Vector2(-10f, 0f);
-            view.Tag.color = new Color(1f, 1f, 1f, 0.7f);
+            FitText(view.Name, 11, 19); // online names can be up to 12 characters
+            view.Tag = UiFactory.CreateText(root, "Tag", 13, TextAnchor.MiddleRight, new Vector2(0.7f, 0.52f), new Vector2(1f, 1f));
+            view.Tag.rectTransform.offsetMax = new Vector2(-8f, 0f);
+            view.Tag.color = new Color(1f, 1f, 1f, 0.55f);
+            view.Health = UiFactory.CreateText(root, "HP", 16, TextAnchor.MiddleRight, new Vector2(0.7f, 0.1f), new Vector2(1f, 0.58f));
+            view.Health.rectTransform.offsetMax = new Vector2(-8f, 0f);
 
-            view.HealthFill = UiFactory.CreateGlossBar(root, "HealthTrack", new Vector2(0f, 0.16f), new Vector2(0.72f, 0.42f),
-                Color.green, out view.HealthFillImage);
-            ((RectTransform)view.HealthFill.parent).offsetMin = new Vector2(24f, 0f);
-            view.Health = UiFactory.CreateText(root, "HP", 20, TextAnchor.MiddleRight, new Vector2(0.72f, 0.05f), new Vector2(1f, 0.5f));
-            view.Health.rectTransform.offsetMax = new Vector2(-10f, 0f);
+            Image track = UiFactory.CreatePanel(root, "HealthTrack", new Color(1f, 1f, 1f, 0.14f), new Vector2(0f, 0.2f), new Vector2(0.7f, 0.29f));
+            track.rectTransform.offsetMin = new Vector2(27f, 0f);
+            UiFactory.MakeRounded(track, 0.15f);
+            view.HealthFillImage = UiFactory.CreatePanel(track.rectTransform, "Fill", Color.green, Vector2.zero, Vector2.one);
+            UiFactory.MakeRounded(view.HealthFillImage, 0.15f);
+            view.HealthFill = view.HealthFillImage.rectTransform;
             return view;
         }
 
         private static void FillCard(CardView view, PlayerCardData data)
         {
-            Highlight(view.Root, view.Group, view.Rim, data.Color, data.Active, data.Alive, 1f);
+            Highlight(view.Group, view.Rim, data.Color, data.Active, data.Alive);
             view.Stripe.color = data.Alive ? data.Color : new Color(0.4f, 0.4f, 0.4f);
             UiFactory.SetText(view.Name, UiFactory.Colorize(data.Name, data.Alive ? Color.white : new Color(0.6f, 0.6f, 0.6f)));
             UiFactory.SetText(view.Tag, data.Alive ? data.Tag : "OUT");
-            UiFactory.SetText(view.Health, data.Alive ? data.Health.ToString() : "-");
+            UiFactory.SetText(view.Health, data.Alive ? data.Health.ToString() : "");
 
             float target = data.MaxHealth > 0 ? Mathf.Clamp01(data.Health / (float)data.MaxHealth) : 0f;
             view.ShownHealth = view.ShownHealth < 0f ? target : Mathf.MoveTowards(view.ShownHealth, target, Time.unscaledDeltaTime * 0.8f);
-            // Green when healthy, through yellow, to red when nearly gone.
-            view.HealthFillImage.color = view.ShownHealth > 0.5f
-                ? Color.Lerp(new Color(1f, 0.85f, 0.2f), new Color(0.35f, 0.9f, 0.4f), (view.ShownHealth - 0.5f) * 2f)
-                : Color.Lerp(new Color(0.95f, 0.25f, 0.2f), new Color(1f, 0.85f, 0.2f), view.ShownHealth * 2f);
+            view.HealthFillImage.color = HealthColor(view.ShownHealth);
+        }
+
+        /// <summary>Green when healthy, through yellow, to red when nearly gone. Shared with the tanks' own bars.</summary>
+        public static Color HealthColor(float health) => health > 0.5f
+            ? Color.Lerp(new Color(1f, 0.85f, 0.2f), new Color(0.35f, 0.9f, 0.4f), (health - 0.5f) * 2f)
+            : Color.Lerp(new Color(0.95f, 0.25f, 0.2f), new Color(1f, 0.85f, 0.2f), health * 2f);
+
+        /// <summary>
+        /// One rule for the top chips and the bottom strips, so they always agree: the active player at full
+        /// brightness with a glowing line in their colour; everyone else dimmed, no line; destroyed players fainter.
+        /// </summary>
+        private static void Highlight(CanvasGroup group, Image line, Color color, bool active, bool alive)
+        {
+            group.alpha = !alive ? 0.35f : active ? 1f : 0.62f;
+            line.enabled = active && alive;
+            float glow = 0.7f + 0.3f * Mathf.Sin(Time.unscaledTime * 4f);
+            line.color = new Color(color.r, color.g, color.b, glow);
         }
 
         /// <summary>
-        /// One rule for the top cards and the bottom panels, so they always agree: the active player is full
-        /// brightness, a little larger, with a glowing rim in their colour; everyone else is dimmed with a faint rim;
-        /// destroyed players fade further.
+        /// A slim strip of three columns on one grid: who and which weapon | angle | power and fuel. The top row
+        /// holds the player, the angle number (centred over its dial) and the power label and number; below are
+        /// the weapon, the dial and the bar. See-through, with a line in the
+        /// player's colour along the top so it's clear whose controls these are.
         /// </summary>
-        private static void Highlight(RectTransform root, CanvasGroup group, Image rim, Color color, bool active, bool alive,
-            float baseScale)
-        {
-            float size = baseScale * (active ? 1.03f : 0.97f);
-            root.localScale = new Vector3(size, size, 1f);
-            group.alpha = !alive ? 0.35f : active ? 1f : 0.6f;
-            rim.enabled = true;
-            float glow = active ? 0.75f + 0.25f * Mathf.Sin(Time.unscaledTime * 4f) : 0.2f;
-            Color tint = alive ? color : new Color(0.5f, 0.5f, 0.5f);
-            rim.color = new Color(tint.r, tint.g, tint.b, glow);
-        }
-
         private AimView CreateAimPanel()
         {
-            // Rim in the player's colour (set in FillAim), so it's obvious whose controls these are.
-            RectTransform root = UiFactory.CreateElevatedPanel(_aimArea, "AimPanel", Vector2.zero, Vector2.one, PanelColor,
-                Color.white, out Image rim, 1.2f);
-            var view = new AimView { Root = root, Rim = rim, Group = root.gameObject.AddComponent<CanvasGroup>() };
+            RectTransform root = UiFactory.CreateRect(_aimArea, "AimPanel", Vector2.zero, Vector2.one);
+            Image back = UiFactory.CreatePanel(root, "Back", new Color(0.03f, 0.04f, 0.07f, 0.55f), Vector2.zero, Vector2.one);
+            UiFactory.MakeRounded(back, 0.6f);
+            var view = new AimView { Root = root, Group = root.gameObject.AddComponent<CanvasGroup>() };
+            view.Rim = UiFactory.CreatePanel(root, "PlayerLine", Color.white, new Vector2(0.04f, 1f), new Vector2(0.96f, 1f));
+            view.Rim.rectTransform.offsetMin = new Vector2(0f, -3f);
+            UiFactory.MakeRounded(view.Rim, 0.2f);
 
-            // Three columns that never overlap: who + weapon | angle | power + fuel. Angle and power share one
-            // pattern (small label and big value on top, a gauge below), so the two read the same way.
-            view.Title = UiFactory.CreateText(root, "Title", 22, TextAnchor.UpperLeft, new Vector2(0.03f, 0.62f), new Vector2(0.37f, 0.95f));
-            FitText(view.Title, 12, 22);
-            view.Weapon = UiFactory.CreateText(root, "Weapon", 32, TextAnchor.MiddleLeft, new Vector2(0.03f, 0.27f), new Vector2(0.37f, 0.64f));
-            view.Weapon.fontStyle = FontStyle.Bold;
-            FitText(view.Weapon, 20, 32);
-            view.Ammo = UiFactory.CreateText(root, "Ammo", 20, TextAnchor.UpperLeft, new Vector2(0.03f, 0.03f), new Vector2(0.37f, 0.28f));
-            view.Ammo.color = new Color(1f, 1f, 1f, 0.7f);
-            FitText(view.Ammo, 11, 20);
+            view.Title = UiFactory.CreateText(root, "Title", 15, TextAnchor.MiddleLeft, new Vector2(0.03f, 0.56f), new Vector2(0.37f, 0.96f));
+            FitText(view.Title, 10, 15);
+            // The weapon, with its ammo right after it in small type (filled in by FillAim).
+            view.Weapon = UiFactory.CreateText(root, "Weapon", 24, TextAnchor.MiddleLeft, new Vector2(0.03f, 0.04f), new Vector2(0.37f, 0.56f));
+            view.Weapon.supportRichText = true; // the name is bold, the ammo after it is not
+            FitText(view.Weapon, 12, 24);
 
-            // Label and value get separate boxes (shrinking if the panel is narrow) so they can never touch.
-            Text angleLabel = UiFactory.CreateText(root, "AngleLabel", 18, TextAnchor.MiddleLeft, new Vector2(0.40f, 0.58f), new Vector2(0.475f, 0.92f));
-            angleLabel.text = "ANGLE";
-            angleLabel.color = new Color(1f, 1f, 1f, 0.7f);
-            FitText(angleLabel, 10, 18);
-            view.Angle = UiFactory.CreateText(root, "Angle", 26, TextAnchor.MiddleRight, new Vector2(0.475f, 0.58f), new Vector2(0.58f, 0.95f));
-            view.Angle.fontStyle = FontStyle.Bold;
-            FitText(view.Angle, 14, 26);
-
-            // Angle gauge: the top half of a ring, centred in the column, with a needle pointing the way the
-            // barrel does. A radial fill from 9 o'clock, clockwise, halfway round draws exactly the top half.
-            Image dial = UiFactory.CreatePanel(root, "Dial", new Color(1f, 1f, 1f, 0.3f), new Vector2(0.49f, 0.1f), new Vector2(0.49f, 0.1f));
+            // Angle: the number on the top row, centred over a half-ring dial whose needle points the way the
+            // barrel does. The ring's centre sits low, so its upper half fills the bottom row.
+            Image dial = UiFactory.CreatePanel(root, "Dial", new Color(1f, 1f, 1f, 0.28f), new Vector2(0.515f, 0.1f), new Vector2(0.515f, 0.1f));
             dial.sprite = ProceduralSprites.Ring;
             dial.type = Image.Type.Filled;
             dial.fillMethod = Image.FillMethod.Radial360;
             dial.fillOrigin = (int)Image.Origin360.Left;
             dial.fillClockwise = true;
             dial.fillAmount = 0.5f;
-            dial.rectTransform.sizeDelta = new Vector2(84f, 84f);
-            Image baseLine = UiFactory.CreatePanel(dial.rectTransform, "Base", new Color(1f, 1f, 1f, 0.3f), new Vector2(0f, 0.5f), new Vector2(1f, 0.5f));
-            baseLine.rectTransform.sizeDelta = new Vector2(0f, 2f);
+            dial.rectTransform.sizeDelta = new Vector2(52f, 52f);
+            view.Dial = dial.rectTransform;
             Image needle = UiFactory.CreatePanel(dial.rectTransform, "Needle", Gold, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f));
             view.Needle = needle.rectTransform;
             view.Needle.pivot = new Vector2(0f, 0.5f);
-            view.Needle.sizeDelta = new Vector2(38f, 5f);
+            view.Needle.sizeDelta = new Vector2(23f, 3f);
             UiFactory.MakeRounded(needle, 0.3f);
-            Image hub = UiFactory.CreatePanel(dial.rectTransform, "Hub", Gold, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f));
-            hub.sprite = ProceduralSprites.SoftDot;
-            hub.rectTransform.sizeDelta = new Vector2(14f, 14f);
+            view.Angle = UiFactory.CreateText(root, "Angle", 20, TextAnchor.MiddleCenter, new Vector2(0.43f, 0.52f), new Vector2(0.6f, 1f));
+            view.Angle.fontStyle = FontStyle.Bold;
+            FitText(view.Angle, 11, 20);
 
-            Text powerLabel = UiFactory.CreateText(root, "PowerLabel", 18, TextAnchor.MiddleLeft, new Vector2(0.61f, 0.58f), new Vector2(0.75f, 0.92f));
+            // Power: a label and value above a thin bar with quarter marks; fuel as a row of cells below.
+            Text powerLabel = UiFactory.CreateText(root, "PowerLabel", 13, TextAnchor.MiddleLeft, new Vector2(0.66f, 0.56f), new Vector2(0.8f, 0.96f));
             powerLabel.text = "POWER";
-            powerLabel.color = new Color(1f, 1f, 1f, 0.7f);
-            FitText(powerLabel, 10, 18);
-            view.Power = UiFactory.CreateText(root, "Power", 26, TextAnchor.MiddleRight, new Vector2(0.75f, 0.58f), new Vector2(0.97f, 0.95f));
+            powerLabel.color = new Color(1f, 1f, 1f, 0.55f);
+            FitText(powerLabel, 8, 13);
+            view.Power = UiFactory.CreateText(root, "Power", 20, TextAnchor.MiddleRight, new Vector2(0.8f, 0.52f), new Vector2(0.97f, 1f));
             view.Power.fontStyle = FontStyle.Bold;
-            FitText(view.Power, 14, 26);
-            view.PowerFill = UiFactory.CreateGlossBar(root, "PowerBar", new Vector2(0.61f, 0.4f), new Vector2(0.97f, 0.58f),
-                new Color(1f, 0.6f, 0.2f), out view.PowerFillImage);
-            // Quarter marks on the groove, so a power can be judged and repeated at a glance.
+            FitText(view.Power, 11, 20);
+            Image powerTrack = UiFactory.CreatePanel(root, "PowerTrack", new Color(1f, 1f, 1f, 0.14f), new Vector2(0.66f, 0.38f), new Vector2(0.97f, 0.5f));
+            UiFactory.MakeRounded(powerTrack, 0.15f);
+            view.PowerFillImage = UiFactory.CreatePanel(powerTrack.rectTransform, "Fill", Color.white, Vector2.zero, Vector2.one);
+            UiFactory.MakeRounded(view.PowerFillImage, 0.15f);
+            view.PowerFill = view.PowerFillImage.rectTransform;
             for (int q = 1; q < 4; q++)
             {
-                Image tick = UiFactory.CreatePanel(view.PowerFill.parent, "Tick", new Color(0f, 0f, 0f, 0.45f),
-                    new Vector2(q * 0.25f, 0.15f), new Vector2(q * 0.25f, 0.85f));
+                Image tick = UiFactory.CreatePanel(powerTrack.rectTransform, "Tick", new Color(0f, 0f, 0f, 0.5f),
+                    new Vector2(q * 0.25f, 0f), new Vector2(q * 0.25f, 1f));
                 tick.rectTransform.sizeDelta = new Vector2(2f, 0f);
             }
 
-            view.FuelGroup = UiFactory.CreateRect(root, "Fuel", new Vector2(0.61f, 0.06f), new Vector2(0.97f, 0.36f)).gameObject;
-            Text fuelLabel = UiFactory.CreateText(view.FuelGroup.transform, "FuelLabel", 16, TextAnchor.MiddleLeft, new Vector2(0f, 0f), new Vector2(0.25f, 1f));
+            view.FuelGroup = UiFactory.CreateRect(root, "Fuel", new Vector2(0.66f, 0.07f), new Vector2(0.97f, 0.3f)).gameObject;
+            Text fuelLabel = UiFactory.CreateText(view.FuelGroup.transform, "FuelLabel", 12, TextAnchor.MiddleLeft, Vector2.zero, new Vector2(0.3f, 1f));
             fuelLabel.text = "FUEL";
-            fuelLabel.color = new Color(1f, 1f, 1f, 0.7f);
-            // Fuel as a row of cells, like a vehicle gauge: easy to read as "about half left".
+            fuelLabel.color = new Color(1f, 1f, 1f, 0.55f);
+            FitText(fuelLabel, 8, 12);
             view.FuelCells = new Image[FuelCells];
             for (int i = 0; i < FuelCells; i++)
             {
-                float from = 0.25f + 0.75f * i / FuelCells, to = 0.25f + 0.75f * (i + 1) / FuelCells;
-                Image cell = UiFactory.CreatePanel(view.FuelGroup.transform, "Cell", Color.white, new Vector2(from, 0.28f), new Vector2(to, 0.72f));
-                cell.sprite = ProceduralSprites.GlossBar;
-                cell.type = Image.Type.Sliced;
-                cell.pixelsPerUnitMultiplier = 4f; // small rounded ends at this size
-                cell.rectTransform.offsetMin = new Vector2(1.5f, 0f);
-                cell.rectTransform.offsetMax = new Vector2(-1.5f, 0f);
+                float from = 0.3f + 0.7f * i / FuelCells, to = 0.3f + 0.7f * (i + 1) / FuelCells;
+                Image cell = UiFactory.CreatePanel(view.FuelGroup.transform, "Cell", Color.white, new Vector2(from, 0.2f), new Vector2(to, 0.8f));
+                cell.rectTransform.offsetMin = new Vector2(1f, 0f);
+                cell.rectTransform.offsetMax = new Vector2(-1f, 0f);
                 view.FuelCells[i] = cell;
             }
 
             return view;
         }
 
-        private static void FillAim(AimView view, AimPanelData data, float scale)
+        /// <param name="compact">Many strips side by side (practice with 5+ players): drop the small extras.</param>
+        private static void FillAim(AimView view, AimPanelData data, bool compact)
         {
-            Highlight(view.Root, view.Group, view.Rim, data.Color, data.Active, data.Alive, scale);
-            UiFactory.SetText(view.Title, UiFactory.Colorize(data.Title, data.Color));
-            UiFactory.SetText(view.Weapon, data.Weapon);
+            Highlight(view.Group, view.Rim, data.Color, data.Active, data.Alive);
+            view.Rim.enabled = data.Alive; // always marks whose strip it is; it pulses (above) for the active one
+            UiFactory.SetText(view.Title, UiFactory.Colorize(data.Title, Color.Lerp(data.Color, Color.white, 0.25f)));
             view.Weapon.color = data.WeaponColor.a > 0f ? data.WeaponColor : Color.white;
-            // Reloading (practice) replaces the ammo line rather than covering the panel: it's about the weapon.
+            // Ammo follows the weapon's name in small, quiet type, so it reads as part of the weapon. Reloading
+            // (practice) takes its place, pulsing. Compact strips keep only the reloading note.
+            string note = null;
             if (data.Reloading)
             {
-                UiFactory.SetText(view.Ammo, "RELOADING...");
-                view.Ammo.color = new Color(1f, 0.85f, 0.4f, 0.55f + 0.45f * Mathf.PingPong(Time.unscaledTime * 3f, 1f));
+                int alpha = Mathf.RoundToInt(255f * (0.55f + 0.45f * Mathf.PingPong(Time.unscaledTime * 3f, 1f)));
+                note = $"<color=#FFD966{alpha:X2}>RELOADING</color>";
             }
-            else
+            else if (!compact && !string.IsNullOrEmpty(data.Ammo))
             {
-                UiFactory.SetText(view.Ammo, data.Ammo);
-                view.Ammo.color = new Color(1f, 1f, 1f, 0.7f);
+                note = $"<color=#FFFFFF99>{data.Ammo}</color>";
             }
+
+            UiFactory.SetText(view.Weapon, note == null ? $"<b>{data.Weapon}</b>" : $"<b>{data.Weapon}</b>  <size=14>{note}</size>");
 
             UiFactory.SetText(view.Angle, data.Angle + "°");
             view.Needle.localRotation = Quaternion.Euler(0f, 0f, data.Angle);
@@ -593,10 +636,18 @@ namespace Game.Presentation.UI
                 bool low = data.Fuel < 0.2f;
                 // Running low: the last cells turn orange and blink.
                 float blink = low ? 0.55f + 0.45f * Mathf.PingPong(Time.unscaledTime * 2.5f, 1f) : 1f;
-                Color on = low ? new Color(1f, 0.55f, 0.2f, blink) : new Color(0.45f, 0.85f, 1f);
+                Color on = low ? new Color(1f, 0.55f, 0.2f, blink) : new Color(0.45f, 0.85f, 1f, 0.9f);
                 for (int i = 0; i < FuelCells; i++)
                     view.FuelCells[i].color = i < lit ? on : new Color(1f, 1f, 1f, 0.1f);
             }
+        }
+
+        /// <summary>A soft dark edge so text with no panel behind it reads over sky and snow alike.</summary>
+        private static void AddShadow(Text text)
+        {
+            var shadow = text.gameObject.AddComponent<Shadow>();
+            shadow.effectColor = new Color(0f, 0f, 0f, 0.6f);
+            shadow.effectDistance = new Vector2(1.5f, -1.5f);
         }
 
         /// <summary>Shrinks long text (e.g. "Paint Bomb") to fit its box instead of spilling into the next column.</summary>

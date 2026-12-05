@@ -35,6 +35,8 @@ namespace Game.Presentation.UI
                 case PromptAction.Aim: return "Left stick ↑↓";
                 case PromptAction.Drive: return "D-pad ←→";
                 case PromptAction.FlipAim: return "Triangle";
+                case PromptAction.Delete: return "Square";
+                case PromptAction.Cancel: return "Circle";
                 default: return "Left stick ←→";
             }
         }
@@ -54,6 +56,8 @@ namespace Game.Presentation.UI
                 case PromptAction.Aim: return "Left stick ↑↓";
                 case PromptAction.Drive: return "D-pad ←→";
                 case PromptAction.FlipAim: return "Y";
+                case PromptAction.Delete: return "X";
+                case PromptAction.Cancel: return "B";
                 default: return "Left stick ←→";
             }
         }
@@ -74,6 +78,8 @@ namespace Game.Presentation.UI
                 case PromptAction.Aim: return "Left stick ↑↓";
                 case PromptAction.Drive: return "D-pad ←→";
                 case PromptAction.FlipAim: return "X";
+                case PromptAction.Delete: return "Y";
+                case PromptAction.Cancel: return "A";
                 default: return "Left stick ←→";
             }
         }
@@ -93,6 +99,8 @@ namespace Game.Presentation.UI
                 case PromptAction.Aim: return "↑ ↓ / W S";
                 case PromptAction.Drive: return "Z C";
                 case PromptAction.FlipAim: return "F";
+                case PromptAction.Delete: return "Backspace";
+                case PromptAction.Cancel: return "Esc";
                 default: return "← → / A D";
             }
         }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Game.Core.Rules;
 
 namespace Game.Platform
@@ -7,6 +8,10 @@ namespace Game.Platform
     /// Online play by command relay. Peers send only ShotCommands; the host checks each one and broadcasts
     /// it, and every peer (host included) applies commands in the order the host broadcast them.
     /// </summary>
+    /// <remarks>
+    /// Besides commands, two kinds of display-only data travel: player names (in the lobby) and aim previews
+    /// (while aiming). Neither is simulation state, and neither changes what the simulation does.
+    /// </remarks>
     public interface IOnlineService
     {
         OnlineState State { get; }
@@ -20,6 +25,21 @@ namespace Game.Platform
 
         string LastError { get; }
 
+        /// <summary>
+        /// This player's name as others will see it. Set before Host or Join; changing it in the lobby updates
+        /// everyone's list.
+        /// </summary>
+        string LocalName { get; set; }
+
+        /// <summary>
+        /// Names of everyone in the lobby, in seat order (the host first). Empty entries are players whose name
+        /// hasn't arrived yet. Kept up to date for joiners by the host.
+        /// </summary>
+        IReadOnlyList<string> LobbyNames { get; }
+
+        /// <summary>Index of this player in <see cref="LobbyNames"/>, or -1 if not known yet.</summary>
+        int LocalLobbyIndex { get; }
+
         void Host(int maxPlayers);
         void Join(string joinCode);
         void Leave();
@@ -32,6 +52,15 @@ namespace Game.Platform
 
         /// <summary>Host only. Sends an approved shot to every peer, including the host itself.</summary>
         void BroadcastShot(ShotCommand command);
+
+        /// <summary>
+        /// Shares where a seat this machine controls is aiming (its player, or the host's CPUs). Unreliable and
+        /// cheap: sent often, and a lost one simply isn't shown.
+        /// </summary>
+        void SendAim(AimPreview preview);
+
+        /// <summary>Another machine's aim preview, already checked by the host to come from that seat's owner.</summary>
+        event Action<AimPreview> AimReceived;
 
         /// <summary>Raised on every peer with that peer's own LocalSeat.</summary>
         event Action<OnlineMatchStart> MatchStarted;

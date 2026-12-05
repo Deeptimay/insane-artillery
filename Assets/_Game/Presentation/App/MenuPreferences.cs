@@ -20,6 +20,10 @@ namespace Game.Presentation.App
         public bool wind = true;
         public int onlineCpuPlayers;
         public bool vibration = true;
+        public bool lively; // false = Calm, the default feel (see Feel)
+
+        /// <summary>The name shown to other players online; asked for when hosting or joining.</summary>
+        public string playerName = "";
 
         // Quick modes (see MenuMode). Custom uses playerCount and cpuSeatMask above.
         public int mode = (int)MenuMode.VsCpu;
